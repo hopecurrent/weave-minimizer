@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# propose-test — prove `minimizer propose` reads an escape and the rules, calls
+# the model, and prints the proposal in the shape it promises.
+#
+# It writes one escape memory and one rules document to loom, starts a mock
+# model that answers with a fenced JSON proposal, runs `minimizer propose`, and
+# checks the output. The namespace is shared, so it works against a test repo
+# tag (`rules:hopecurrent/propose-test-repo`) of its own and deletes everything
+# it wrote.
+#
+# It needs a loom to talk to:
+#
+#     CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#     CLICKHOUSE_LOOM_TOKEN   a token with writer and viewer over engineering
+#
+# Requires: bash, curl, jq, python3.
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+PROG=$(basename "$0")
+
+fail() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+ok() { printf 'ok  %s\n' "$1"; }
+
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || fail "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || fail "CLICKHOUSE_LOOM_TOKEN is not set"
+command -v curl >/dev/null 2>&1 || fail "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || fail "jq is not on PATH"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not on PATH"
+
+ORG=hopecurrent
+NS=engineering
+AGENT=propose-test
+TEST_REPO=hopecurrent/propose-test-repo
+
+STAMP=$(date +%s)-$$
+ESCAPE_ARG="test-escape-$STAMP"
+ESCAPE_KEY="escape/$TEST_REPO/$ESCAPE_ARG"
+RULES_TAG="rules:$TEST_REPO"
+RULES_URI="propose-test/rules-$STAMP.txt"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/propose-test.XXXXXX")
+# A native tool (python3, jq) cannot read an MSYS path, so hand it the mixed
+# form; bash keeps using the MSYS form. Both name the same file.
+TMP_WIN=$(cygpath -m "$TMP" 2>/dev/null || printf '%s' "$TMP")
+trap 'cleanup' EXIT
+
+loom() { # loom <op> <json-body> — POST, print the answer.
+  curl -sS -m 20 -X POST "${CLICKHOUSE_LOOM_URL%/}/v1/$1" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$2"
+}
+
+cleanup() {
+  loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" \
+    '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
+    '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
+  [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+
+# --- write the escape the model is asked to explain ---
+# The value carries the three things the model reasons over: the request, the
+# files it touched, and what the gate said. The escapes subcommand will write
+# this shape; the test writes it by hand.
+escape_val=$(jq -nc \
+  --arg run "$STAMP" \
+  '{request: "add a flag and rename the option it switches",
+    files: ["src/cli.rs", "src/options.rs"],
+    verdict: "fit",
+    gate: "fit: one purpose per lane",
+    ci: "failed on CI: the rename broke the flag test",
+    run: $run}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" --argjson v "$escape_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["propose-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the escape memory: $resp"
+ok "wrote escape memory $ESCAPE_KEY"
+
+# --- write the current rules, tagged rules:<repo> ---
+rules_content='# propose-test rules
+# One rule a line.
+A change request that touches two parts is too big: one purpose is one lane.'
+resp=$(loom knowledge.add "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" --arg c "$rules_content" --arg tag "$RULES_TAG" \
+  '{org: $o, namespace: $n, source_uri: $u, content: $c, title: "propose-test rules",
+    tags: [$tag], agent: "propose-test"}')")
+printf '%s' "$resp" | jq -e '.found == true or .doc_id != null or .source_uri != null' >/dev/null 2>&1 \
+  || fail "could not write the rules document: $resp"
+ok "wrote rules document tagged $RULES_TAG"
+
+# --- the mock model ---
+# A tiny HTTP server that answers one OpenAI-compatible chat completion with a
+# FENCED JSON proposal, so the test also exercises the fence-stripping path. It
+# binds port 0 and writes the chosen port to a file so the test never races a
+# fixed port.
+cat >"$TMP/mock.py" <<'PY'
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port_file = sys.argv[1]
+proposal = {
+    "action": "add",
+    "rule": "A change request that both renames an option and adds a flag is too big: one purpose is one lane.",
+    "reason": "The escape asked for a rename and a new flag at once, and the gate said fit.",
+}
+content = "```json\n" + json.dumps(proposal) + "\n```"
+body = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        self.rfile.read(n)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+
+python3 "$TMP_WIN/mock.py" "$TMP_WIN/port" &
+MOCK_PID=$!
+
+attempt=0
+while [ ! -s "$TMP/port" ] && [ "$attempt" -lt 50 ]; do
+  attempt=$((attempt + 1))
+  sleep 0.2
+done
+[ -s "$TMP/port" ] || fail "the mock model never reported a port"
+MOCK_PORT=$(cat "$TMP/port")
+ok "mock model listening on 127.0.0.1:$MOCK_PORT"
+
+# --- run the real script from a copy with no .env beside it, so a developer's
+#     own .env cannot shadow the environment this test sets ---
+mkdir -p "$TMP/bin"
+cp "$HERE/minimizer" "$TMP/bin/minimizer"
+chmod +x "$TMP/bin/minimizer"
+MINIMIZER="$TMP/bin/minimizer"
+
+run_propose() { # run_propose <extra...> — the CLI with the loom + mock-model env set.
+  CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+    CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+    MODEL_URL="http://127.0.0.1:$MOCK_PORT" \
+    MODEL_KEY="test-key" \
+    MODEL="test-model" \
+    WEAVE_REPO="$TEST_REPO" \
+    "$MINIMIZER" propose "$@"
+}
+
+# --- the happy path ---
+out=""
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+  if out=$(run_propose "$ESCAPE_ARG" 2>&1); then
+    printf '%s' "$out" | grep -q "proposal for $ESCAPE_KEY" && break
+  fi
+  attempt=$((attempt + 1))
+  sleep 2
+done
+
+printf '%s\n' "$out" | grep -q "proposal for $ESCAPE_KEY" \
+  || fail "the proposal header is missing for $ESCAPE_KEY; output was:\n$out"
+ok "header names the escape key"
+
+printf '%s\n' "$out" | grep -q '^action  add' \
+  || fail "action line is missing or wrong; output was:\n$out"
+ok "action line reads the model's action"
+
+printf '%s\n' "$out" | grep -q '^rule    A change request that both renames' \
+  || fail "rule line is missing or wrong; output was:\n$out"
+ok "rule line reads the model's rule"
+
+printf '%s\n' "$out" | grep -q '^reason  The escape asked' \
+  || fail "reason line is missing or wrong; output was:\n$out"
+ok "reason line reads the model's reason"
+
+# The raw JSON is printed after a `raw` marker, and must parse as the object the
+# model returned.
+raw=$(printf '%s\n' "$out" | awk '/^raw$/{f=1; next} f')
+printf '%s' "$raw" | jq -e '.action == "add" and (.rule | startswith("A change request"))' >/dev/null 2>&1 \
+  || fail "the raw JSON is missing or does not parse; raw was:\n$raw"
+ok "raw JSON is printed and parses"
+
+# --- both halves of the request reached the mock model ---
+# The mock does not record its request, so check the minimizer's own contract
+# instead: the escape text and the rules text are what it sends. Re-run and
+# capture the request by pointing at a recording mock.
+cat >"$TMP/record.py" <<'PY'
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port_file = sys.argv[1]
+seen_file = sys.argv[2]
+body = json.dumps({"choices": [{"message": {"content": json.dumps(
+    {"action": "change", "rule": "r", "reason": "w"})}}]}).encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        with open(seen_file, "wb") as fh:
+            fh.write(self.rfile.read(n))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as fh:
+    fh.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+
+python3 "$TMP_WIN/record.py" "$TMP_WIN/rport" "$TMP_WIN/seen.json" &
+REC_PID=$!
+attempt=0
+while [ ! -s "$TMP/rport" ] && [ "$attempt" -lt 50 ]; do
+  attempt=$((attempt + 1))
+  sleep 0.2
+done
+[ -s "$TMP/rport" ] || fail "the recording mock never reported a port"
+
+CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+  CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+  MODEL_URL="http://127.0.0.1:$(cat "$TMP/rport")" \
+  MODEL_KEY="test-key" MODEL="test-model" WEAVE_REPO="$TEST_REPO" \
+  "$MINIMIZER" propose "$ESCAPE_ARG" >/dev/null 2>&1 \
+  || fail "propose exited non-zero against the recording mock"
+kill "$REC_PID" >/dev/null 2>&1 || true
+
+seen_sys=$(jq -r '.messages[0].content' "$TMP_WIN/seen.json")
+seen_user=$(jq -r '.messages[1].content' "$TMP_WIN/seen.json")
+printf '%s' "$seen_sys" | grep -q "You propose one rule change that would have caught an escape" \
+  || fail "the system message is not the one the spec fixes"
+ok "system message matches the spec"
+printf '%s' "$seen_user" | grep -q "add a flag and rename the option it switches" \
+  || fail "the escape request did not reach the model"
+printf '%s' "$seen_user" | grep -q "A change request that touches two parts is too big" \
+  || fail "the current rules did not reach the model"
+ok "the escape and the current rules both reached the model"
+
+# --- the failure paths: each must exit 1, when no .env would mask them ---
+if [ -f "$HERE/.env" ]; then
+  printf 'skip  error-path checks (.env beside the script would supply the values)\n'
+else
+  if run_propose >/dev/null 2>&1; then
+    fail "propose should exit 1 when the escape key is missing"
+  fi
+  ok "missing escape key exits 1"
+
+  if MODEL_URL= MODEL_KEY= MODEL= CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+    CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" WEAVE_REPO="$TEST_REPO" \
+    "$MINIMIZER" propose "$ESCAPE_ARG" >/dev/null 2>&1; then
+    fail "propose should exit 1 when the model env is missing"
+  fi
+  ok "missing model env exits 1"
+
+  if CLICKHOUSE_LOOM_URL=http://127.0.0.1:9 CLICKHOUSE_LOOM_TOKEN=x \
+    MODEL_URL="http://127.0.0.1:$MOCK_PORT" MODEL_KEY=k MODEL=m WEAVE_REPO="$TEST_REPO" \
+    "$MINIMIZER" propose "$ESCAPE_ARG" >/dev/null 2>&1; then
+    fail "propose should exit 1 when loom is unreachable"
+  fi
+  ok "unreachable loom exits 1"
+
+  if run_propose "no-such-escape-key" >/dev/null 2>&1; then
+    fail "propose should exit 1 when the escape memory does not exist"
+  fi
+  ok "missing escape memory exits 1"
+fi
+
+printf '%s: ok\n' "$PROG"

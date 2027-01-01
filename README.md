@@ -40,7 +40,8 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
 | `minimizer apply <key>` | owner approved: writes rule to loom, runs regression, prints result |
 
-Only `ledger` is built today. The rest are the shape they will take.
+Only `ledger` and `propose` are built today. `escapes` and `apply` are the shape
+they will take.
 
 ### `minimizer ledger`
 
@@ -81,13 +82,56 @@ Exit codes: `0` on success, and `0` with `no verdicts found` when loom holds no
 verdict memory. `1` when a required variable is missing, or loom cannot be
 reached, or answers with an error.
 
+### `minimizer propose <escape-key>`
+
+Reads one escape and the current rules for the repo, calls the model once, and
+prints the one rule change that would have caught the escape — then the raw JSON
+the model returned.
+
+```sh
+minimizer propose test-escape-1234
+```
+
+```
+proposal for escape/hopecurrent/weave-is-it-too-big/test-escape-1234
+
+action  add
+rule    A change request that both renames an option and adds a flag is too big: one purpose is one lane.
+reason  The escape asked for a rename and a new flag at once, and the gate said fit.
+
+raw
+{"action":"add","rule":"A change request that both renames an option and adds a flag is too big: one purpose is one lane.","reason":"The escape asked for a rename and a new flag at once, and the gate said fit."}
+```
+
+How it reads:
+
+- **The escape.** It reads the memory whose key is `escape/<repo>/<escape-key>`,
+  where `<repo>` is `WEAVE_REPO`. `memory.get` runs under the wildcard agent,
+  because the escapes subcommand writes it under its own. It needs the value to
+  carry the request, the files and what the gate said; any names those fields
+  use are read where they can be, and the whole value is passed on either way.
+- **The rules.** It searches the knowledge documents tagged `rules:<repo>`,
+  then reads each whole with `knowledge.get` — search returns passages, and the
+  model needs the rules as they stand, not a sample of them.
+- **The model.** One request to `MODEL_URL` + `/v1/chat/completions`, with the
+  system message that fixes the answer as
+  `{action: 'add'|'change', rule, reason}` and a user message carrying the escape
+  and the rules. The reply may be a bare JSON object or a fenced one; anything
+  else is printed raw and refused. No `temperature` drift: the call pins
+  `temperature: 0`, the discipline the gates themselves use.
+
+Exit codes: `0` on success. `1` when a required variable is missing, or the
+escape memory does not exist, or loom is unreachable, or the model is
+unreachable, or answers an error, or answers content that is not JSON.
+
 ## Environment
 
 - `CLICKHOUSE_LOOM_URL` / `CLICKHOUSE_LOOM_TOKEN` — the loom server. Required by
-  `ledger`.
-- `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`. Read from the
-  environment; not used by `ledger`.
-- `WEAVE_REPO` — the repository the minimizer operates on.
+  `ledger` and `propose`.
+- `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`. Required by
+  `propose`; not used by `ledger`.
+- `WEAVE_REPO` — the repository the minimizer operates on. Required by `propose`,
+  because the escape key and the rules tag are built from it.
 
 A `.env` beside the script is sourced first, if present. `.env` is gitignored;
 copy `.env.example` to start one.
@@ -107,4 +151,16 @@ export CLICKHOUSE_LOOM_TOKEN=…
 ./test/ledger-test
 ```
 
-Requires `bash`, `curl` and `jq`.
+`test/propose-test` writes one escape memory and one rules document to loom,
+starts a mock model that answers a fenced JSON proposal, runs
+`minimizer propose`, and checks the output shape and the exit codes. It works
+against a test repo tag of its own and deletes everything it wrote. It needs the
+same loom, and `python3` for the mock:
+
+```sh
+export CLICKHOUSE_LOOM_URL=http://localhost:7777
+export CLICKHOUSE_LOOM_TOKEN=…
+./test/propose-test
+```
+
+Requires `bash`, `curl`, `jq` and, for `propose-test`, `python3`.

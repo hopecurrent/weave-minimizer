@@ -9,7 +9,7 @@
 | W3 | weave | rule loading: `too-big.tsv` loaded as loom document `rules:weave-is-it-too-big` | open | — |
 | M3 | minimizer | `minimizer ledger`: queries loom verdicts, prints cost report | done | W2 |
 | M4 | minimizer | `minimizer escapes`: finds fit verdicts where CI later failed | open | W2 |
-| M5 | minimizer | `minimizer propose`: reads escape + rules, calls model, prints proposed rule | open | M4, W3 |
+| M5 | minimizer | `minimizer propose`: reads escape + rules, calls model, prints proposed rule | done | M4, W3 |
 | M6 | minimizer | `minimizer apply`: writes accepted rule to loom, runs regression | open | M5 |
 
 ## Order

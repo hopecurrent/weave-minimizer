@@ -1,0 +1,4 @@
+# The shell scripts must keep LF endings on every platform, or the shebang
+# line ends in CR and `./minimizer` fails to start.
+minimizer text eol=lf
+test/ledger-test text eol=lf

@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# minimizer — the harness over the weaves. One CLI, one script.
+#
+# It reads what the weaves wrote and prints what they cost. Today it knows one
+# subcommand, `ledger`, which reads every verdict memory in loom and prints the
+# cost report. `escapes`, `propose` and `apply` come later (see LANES.md).
+#
+#     minimizer ledger
+#
+# Configuration comes from the environment (a .env beside this script is
+# sourced first, if present):
+#
+#   CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#   CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom
+#   MODEL_URL               the model base URL (read; used by later subcommands)
+#   MODEL_KEY               the model key (read; used by later subcommands)
+#
+# Requires: bash, curl, jq.
+set -eu
+
+PROG=$(basename "$0")
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+# Source .env beside this script, if there is one. `set -a` exports each
+# assignment so the values reach curl and jq as well.
+if [ -f "$HERE/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$HERE/.env"
+  set +a
+fi
+
+# The one org and namespace every minimizer call is made as. Fixed here, the
+# way the weave leaves fix them (see design/notes and clickhouse-loom.md).
+# The verdict memories are written by the hears-verdict leaf under its own
+# agent, so the reads below use the wildcard agent rather than this one.
+ORG=hopecurrent
+NAMESPACE=engineering
+AGENT='*'
+
+# One request's timeout, in seconds.
+TIMEOUT=30
+
+die() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: minimizer <subcommand> [args...]
+
+subcommands:
+  ledger                 read every verdict memory from loom, print the cost report
+
+environment:
+  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger)
+  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger)
+  MODEL_URL               the model base URL (read; used by later subcommands)
+  MODEL_KEY               the model key (read; used by later subcommands)
+
+A .env beside this script is sourced if present.
+EOF
+}
+
+require_tools() {
+  command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+  command -v jq >/dev/null 2>&1 || die "jq is not on PATH"
+}
+
+require_loom_env() {
+  [ -n "${CLICKHOUSE_LOOM_URL:-}" ] || die "CLICKHOUSE_LOOM_URL is not set"
+  [ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || die "CLICKHOUSE_LOOM_TOKEN is not set"
+}
+
+# loom_call <op> <json-body> — POST the body, set LOOM_RESP to the JSON answer.
+# Returns non-zero with the reason on stderr on any failure: a server it cannot
+# reach, an HTTP error, or a body that is not JSON.
+loom_call() {
+  op=$1
+  body=$2
+  url="${CLICKHOUSE_LOOM_URL%/}/v1/$op"
+
+  # curl is a native program here and cannot write an MSYS path, so keep the
+  # answer in a shell variable; the trailing line curl appends with -w is the
+  # HTTP status.
+  if ! out=$(curl -sS -m "$TIMEOUT" -w $'\n%{http_code}' \
+    -X POST "$url" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$body" 2>&1); then
+    printf '%s: could not reach loom at %s (is the server up?)\n' "$PROG" "$url" >&2
+    return 1
+  fi
+
+  http=${out##*$'\n'}
+  resp=${out%$'\n'*}
+
+  if ! printf '%s\n' "$resp" | jq . >/dev/null 2>&1; then
+    printf '%s: loom answered HTTP %s with no JSON: %s\n' "$PROG" "$http" "$resp" >&2
+    return 1
+  fi
+  case "$http" in
+    2*) ;;
+    *)
+      printf '%s: loom answered HTTP %s: %s\n' "$PROG" "$http" "$resp" >&2
+      return 1
+      ;;
+  esac
+
+  LOOM_RESP=$resp
+  return 0
+}
+
+# ledger — every verdict memory in loom, summarised as a cost report.
+cmd_ledger() {
+  require_tools
+  require_loom_env
+
+  # 1. Find the verdict memories. The hears-verdict leaf writes them with a
+  #    memory_key starting `verdict/`; search the namespace for "verdict" and
+  #    keep the keys that carry the prefix.
+  search_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" \
+    '{org: $org, namespace: $ns, query: "verdict", top_k: 200}')
+  loom_call "memory.search" "$search_body" || exit 1
+
+  keys=$(printf '%s\n' "$LOOM_RESP" \
+    | jq -r '.results[]? | select((.memory_key // "") | startswith("verdict/")) | .memory_key')
+
+  if [ -z "$keys" ]; then
+    printf 'no verdicts found\n'
+    exit 0
+  fi
+
+  # 2. Read the value of each verdict in one round-trip. The value is the JSON
+  #    object the leaf wrote: {verdict, tokens_spent, reasons}.
+  keys_json=$(printf '%s\n' "$keys" | jq -R . | jq -sc .)
+  get_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+    --argjson keys "$keys_json" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_keys: $keys}')
+  loom_call "memory.bulk_get" "$get_body" || exit 1
+
+  # 3. One `verdict<TAB>tokens` row per memory whose value parses. The leaf
+  #    writes the value as {verdict, tokens_spent, reasons}; it may also arrive
+  #    wrapped in a stol event envelope, so accept .data.to as a fallback for
+  #    the verdict and .data.tokens_spent for the cost.
+  rows=$(printf '%s\n' "$LOOM_RESP" | jq -r '
+    .results // {}
+    | to_entries[]
+    | (.value.value // empty)
+    | select(. != "")
+    | ( if type == "string" then (fromjson? // {}) else . end )
+    | select(type == "object")
+    | [ (.verdict // .data.verdict // .data.to // .data.record.verdict // "unknown"),
+        ((.tokens_spent // .data.tokens_spent // 0) | tonumber? // 0) ]
+    | @tsv' 2>/dev/null || true)
+
+  if [ -z "$rows" ]; then
+    printf 'no verdicts found\n'
+    exit 0
+  fi
+
+  # 4. The report.
+  printf '%s\n' "$rows" | awk -F'\t' -v org="$ORG" -v ns="$NAMESPACE" '
+    {
+      judged++
+      tok += $2
+      if ($1 == "fit") fit++
+      else if ($1 == "too-big") big++
+      else if ($1 == "reshape-needed") reshaped++
+      else other++
+    }
+    END {
+      printf "verdict ledger — %s/%s\n\n", org, ns
+      printf "judged            %d\n", judged
+      printf "fit               %d\n", fit + 0
+      printf "too-big           %d\n", big + 0
+      printf "reshape-needed    %d\n", reshaped + 0
+      if (other > 0) printf "other             %d\n", other
+      printf "tokens spent      %d\n", tok
+      if (judged > 0) {
+        avg = tok / judged
+        if (avg == int(avg)) printf "avg per judgment  %d\n", avg
+        else printf "avg per judgment  %.1f\n", avg
+      } else {
+        printf "avg per judgment  0\n"
+      }
+    }'
+}
+
+op=${1:-}
+shift 2>/dev/null || true
+
+case "$op" in
+  ledger) cmd_ledger "$@" ;;
+  -h | --help | help)
+    usage
+    exit 0
+    ;;
+  '')
+    usage >&2
+    exit 1
+    ;;
+  *) die "no such subcommand: $op (try --help)" ;;
+esac

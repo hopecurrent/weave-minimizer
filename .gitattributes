@@ -2,3 +2,4 @@
 # line ends in CR and `./minimizer` fails to start.
 minimizer text eol=lf
 test/ledger-test text eol=lf
+test/propose-test text eol=lf

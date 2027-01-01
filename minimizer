@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # minimizer — the harness over the weaves. One CLI, one script.
 #
-# It reads what the weaves wrote and prints what they cost. Today it knows one
-# subcommand, `ledger`, which reads every verdict memory in loom and prints the
-# cost report. `escapes`, `propose` and `apply` come later (see LANES.md).
+# It reads what the weaves wrote and prints what they cost. It knows two
+# subcommands: `ledger` reads every verdict memory in loom and prints the cost
+# report; `propose` reads one escape and the current rules and asks the model
+# for one rule change. `escapes` and `apply` come later (see LANES.md).
 #
 #     minimizer ledger
+#     minimizer propose <escape-key>
 #
 # Configuration comes from the environment (a .env beside this script is
 # sourced first, if present):
 #
 #   CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
 #   CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom
-#   MODEL_URL               the model base URL (read; used by later subcommands)
-#   MODEL_KEY               the model key (read; used by later subcommands)
+#   MODEL_URL               the model base URL, e.g. https://openrouter.ai/api
+#   MODEL_KEY               the model key
+#   MODEL                   the model id
+#   WEAVE_REPO              the repository the minimizer operates on
 #
 # Requires: bash, curl, jq.
 set -eu
@@ -38,8 +42,10 @@ ORG=hopecurrent
 NAMESPACE=engineering
 AGENT='*'
 
-# One request's timeout, in seconds.
+# One request's timeout, in seconds. Loom answers fast; the model call needs
+# longer, because a proposal is one generation rather than one lookup.
 TIMEOUT=30
+MODEL_TIMEOUT=120
 
 die() {
   printf '%s: %s\n' "$PROG" "$1" >&2
@@ -52,12 +58,15 @@ usage: minimizer <subcommand> [args...]
 
 subcommands:
   ledger                 read every verdict memory from loom, print the cost report
+  propose <escape-key>   read one escape and the current rules, ask the model for one rule change
 
 environment:
-  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger)
-  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger)
-  MODEL_URL               the model base URL (read; used by later subcommands)
-  MODEL_KEY               the model key (read; used by later subcommands)
+  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger, propose)
+  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger, propose)
+  MODEL_URL               the model base URL (required by propose)
+  MODEL_KEY               the model key (required by propose)
+  MODEL                   the model id (required by propose)
+  WEAVE_REPO              the repository the minimizer operates on (required by propose)
 
 A .env beside this script is sourced if present.
 EOF
@@ -71,6 +80,12 @@ require_tools() {
 require_loom_env() {
   [ -n "${CLICKHOUSE_LOOM_URL:-}" ] || die "CLICKHOUSE_LOOM_URL is not set"
   [ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || die "CLICKHOUSE_LOOM_TOKEN is not set"
+}
+
+require_model_env() {
+  [ -n "${MODEL_URL:-}" ] || die "MODEL_URL is not set"
+  [ -n "${MODEL_KEY:-}" ] || die "MODEL_KEY is not set"
+  [ -n "${MODEL:-}" ] || die "MODEL is not set"
 }
 
 # loom_call <op> <json-body> — POST the body, set LOOM_RESP to the JSON answer.
@@ -190,11 +205,134 @@ cmd_ledger() {
     }'
 }
 
+# escape_brief <escape-key> <escape-json> — the escape details as a person
+# reads them, plus the raw value so nothing is lost. The fields the gate and the
+# escapes subcommand write are request, files, verdict and what the gate said; a
+# value that names any of them differently is still carried whole.
+escape_brief() {
+  printf 'ESCAPE %s\n' "$1"
+  printf '%s' "$2" | jq -r '
+    "request: " + ((.request // .change // .sentence // "(none given)") | tostring),
+    "files: " + ((.files // [])
+      | if (type == "array") and (length > 0) then join(", ") else "(none)" end),
+    "verdict: " + ((.verdict // .data.verdict // .data.to // "(none)") | tostring),
+    "what the gate said: " + ((.gate // .reasons // .reason // .data.reasons // "(none)")
+      | if type == "array" then join("; ") else tostring end),
+    (if (.ci // .data.ci) then "ci: " + ((.ci // .data.ci) | tostring) else empty end)'
+  printf 'raw: %s' "$2"
+}
+
+# propose <escape-key> — read the escape memory `escape/<repo>/<escape-key>` and
+# the current rules tagged `rules:<repo>`, call the model once, and print the one
+# rule change it proposes.
+cmd_propose() {
+  escape_arg=${1:-}
+  [ -n "$escape_arg" ] || die "usage: minimizer propose <escape-key>"
+  require_tools
+  require_loom_env
+  require_model_env
+  [ -n "${WEAVE_REPO:-}" ] || die "WEAVE_REPO is not set (the escape and rules keys are built from it)"
+
+  repo=$WEAVE_REPO
+  escape_key="escape/$repo/$escape_arg"
+  rules_tag="rules:$repo"
+
+  # 1. The escape memory, whole. The escapes subcommand writes it under its own
+  #    agent, so read it with the wildcard agent.
+  get_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg k "$escape_key" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_key: $k}')
+  loom_call "memory.get" "$get_body" || exit 1
+
+  found=$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')
+  [ "$found" = "true" ] || die "no escape memory at $escape_key"
+  escape_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
+
+  # 2. The current rules: every document tagged `rules:<repo>`. Search the tag
+  #    to find them, then read each whole — search returns passages, and the
+  #    model needs the rules as they stand, not a sample of them.
+  req_text=$(printf '%s' "$escape_json" | jq -r '.request // .change // .sentence // empty')
+  [ -n "$req_text" ] || req_text="rules"
+  search_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg q "$req_text" --arg tag "$rules_tag" \
+    '{org: $org, namespace: $ns, query: $q, tags: [$tag], top_k: 20}')
+  loom_call "knowledge.search" "$search_body" || exit 1
+
+  uris=$(printf '%s' "$LOOM_RESP" | jq -r '.results[]?.source_uri // empty' | sort -u)
+
+  rules_text=""
+  for uri in $uris; do
+    doc_body=$(jq -nc \
+      --arg org "$ORG" --arg ns "$NAMESPACE" --arg u "$uri" \
+      '{org: $org, namespace: $ns, source_uri: $u}')
+    loom_call "knowledge.get" "$doc_body" || exit 1
+    doc=$(printf '%s' "$LOOM_RESP" | jq -r 'select(.found == true) | .content // empty')
+    [ -n "$doc" ] || continue
+    rules_text="$rules_text
+--- $uri ---
+$doc"
+  done
+  [ -n "$rules_text" ] || rules_text="
+(no rules found for tag $rules_tag)"
+
+  # 3. One model request, tightly funneled: the escape, then the rules.
+  system_msg="You propose one rule change that would have caught an escape. Read the current rules and the escape below. Propose one new rule, or one change to an existing rule, that would have caught it. Answer as JSON: {action: 'add'|'change', rule: 'the proposed rule text', reason: 'why this catches it'}"
+  user_msg=$(escape_brief "$escape_key" "$escape_json")
+  user_msg="$user_msg
+
+CURRENT RULES ($rules_tag)$rules_text"
+
+  req_body=$(jq -nc \
+    --arg model "$MODEL" --arg sys "$system_msg" --arg user "$user_msg" \
+    '{model: $model, temperature: 0,
+      messages: [{role: "system", content: $sys}, {role: "user", content: $user}]}')
+
+  url="${MODEL_URL%/}/v1/chat/completions"
+  if ! out=$(curl -sS -m "$MODEL_TIMEOUT" -w $'\n%{http_code}' \
+    -X POST "$url" \
+    -H "Authorization: Bearer $MODEL_KEY" \
+    -H "Content-Type: application/json" \
+    --data "$req_body" 2>&1); then
+    die "could not reach the model at $url"
+  fi
+
+  http=${out##*$'\n'}
+  resp=${out%$'\n'*}
+  case "$http" in
+    2*) ;;
+    *) die "the model answered HTTP $http: $resp" ;;
+  esac
+
+  reply=$(printf '%s' "$resp" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)
+  [ -n "$reply" ] || die "the model answered no content: $resp"
+
+  # 4. The reply must be the JSON object the system message asked for. A fenced
+  #    block is accepted; anything else is printed raw and refused.
+  clean=$(printf '%s' "$reply" | sed -e 's/```json//g' -e 's/```//g')
+  if ! printf '%s' "$clean" | jq -e . >/dev/null 2>&1; then
+    printf '%s\n' "$reply"
+    die "the model's reply was not JSON"
+  fi
+  proposal=$(printf '%s' "$clean" | jq -c .)
+
+  # 5. The proposal, as a person reads it, then the raw JSON.
+  action=$(printf '%s' "$proposal" | jq -r '.action // "?"')
+  rule=$(printf '%s' "$proposal" | jq -r '.rule // ""')
+  reason=$(printf '%s' "$proposal" | jq -r '.reason // ""')
+
+  printf 'proposal for %s\n\n' "$escape_key"
+  printf 'action  %s\n' "$action"
+  printf 'rule    %s\n' "$rule"
+  printf 'reason  %s\n' "$reason"
+  printf '\nraw\n%s\n' "$proposal"
+}
+
 op=${1:-}
 shift 2>/dev/null || true
 
 case "$op" in
   ledger) cmd_ledger "$@" ;;
+  propose) cmd_propose "$@" ;;
   -h | --help | help)
     usage
     exit 0

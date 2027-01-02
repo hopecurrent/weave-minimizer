@@ -35,7 +35,7 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 
 | command | what it does |
 |---|---|
-| `minimizer ledger` | queries loom verdict memories, prints tokens spent, tokens saved, avg cost |
+| `minimizer ledger` | lists loom verdict memories, prints judgment and worker cost (spent, wasted, saved) |
 | `minimizer escapes <weave>` | finds fit verdicts where CI later failed, returns escape keys |
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
 | `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, replays the escape through the gate to confirm the improvement |
@@ -46,8 +46,8 @@ All four subcommands are built.
 ### `minimizer ledger`
 
 Reads every verdict memory in loom and prints the cost report: how many
-requests the gate judged, the count in each verdict, the tokens spent, and the
-average cost of one judgment.
+requests the gate judged, the count in each verdict, what the gate spent
+judging, what the workers spent building, and what the gate saved.
 
 ```sh
 minimizer ledger
@@ -62,21 +62,30 @@ too-big           1
 reshape-needed    1
 tokens spent      600
 avg per judgment  150
+worker tokens spent   9000
+worker tokens wasted  2000
+escapes               1
+tokens saved          2250
 ```
 
 How it reads:
 
-- It queries loom with `POST /v1/memory.search`, body `{org, namespace, query}`,
-  with `org` `hopecurrent`, `namespace` `engineering` and `query` `verdict`, and
-  keeps the hits whose `memory_key` starts `verdict/` — the prefix the
-  `hears-verdict` leaf writes.
-- It then reads those memories' values in one `POST /v1/memory.bulk_get`, under
-  the wildcard agent, because the leaf writes them under its own agent. The
-  value is the JSON object the leaf wrote: `{verdict, tokens_spent, reasons}`.
-  A value wrapped in a stol event envelope is also read, taking the verdict from
-  `data.to`.
-- `fit`, `too-big` and `reshape-needed` are counted by name; any other value
-  shows as `other`.
+- It lists the verdict memories with `POST /v1/memory.list`, `prefix`
+  `verdict/` — the prefix the `hears-verdict` leaf writes — under the wildcard
+  agent, because the leaf writes them under its own. A prefix listing finds
+  every verdict; a semantic search can miss some and count a partial set.
+- Each entry's value is the JSON object the leaf wrote:
+  `{verdict, tokens_spent, reasons}`. A value wrapped in a stol event envelope
+  is also read, taking the verdict from `data.to`. `fit`, `too-big` and
+  `reshape-needed` are counted by name; any other value shows as `other`.
+- `tokens spent` sums the gate's own `tokens_spent`, and `avg per judgment` is
+  that over the judged count.
+- `worker tokens spent` sums `worker_tokens`, the field `scripts/worker-cost`
+  adds to a verdict once its worker has run. `worker tokens wasted` sums it over
+  the verdicts whose escape sibling `escape/<repo>/<record-id>` exists, found in
+  one `POST /v1/memory.list` with `prefix` `escape/`: a change the gate passed
+  that later proved wrong. `tokens saved` is the escape count times the average
+  worker cost — the gate's estimated saving.
 
 Exit codes: `0` on success, and `0` with `no verdicts found` when loom holds no
 verdict memory. `1` when a required variable is missing, or loom cannot be
@@ -314,9 +323,12 @@ copy `.env.example` to start one.
 ## Test
 
 `test/ledger-test` writes three known verdict memories to loom, runs
-`minimizer ledger`, and checks the report's counts against them. The namespace
-is shared, so it measures the delta its three writes make over a baseline it
-reads first, then deletes what it wrote.
+`minimizer ledger`, and checks the report's counts against them. Each verdict
+carries a `worker_tokens` cost, and one has an escape sibling, so the worker
+lines (spent, wasted, saved) are measured too. The namespace is shared, so it
+measures the delta its writes make over a baseline it reads first, then deletes
+what it wrote. Loom merges a value it has seen (and near-duplicates), so each
+verdict's value is made unique.
 
 It needs a real loom, with a token that can write and read `engineering`:
 

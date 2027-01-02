@@ -12,6 +12,7 @@
 | M5 | minimizer | `minimizer propose`: reads escape + rules, calls model, prints proposed rule | done | M4, W3 |
 | M6 | minimizer | `minimizer apply`: writes accepted rule to loom, runs regression | done | M5 |
 | M7 | minimizer | `minimizer apply`: replays the escape through the gate, confirms or denies the improvement | done | M6 |
+| M7 | minimizer | `ledger`: worker cost — spent, wasted, saved | done | M3 |
 
 ## Order
 

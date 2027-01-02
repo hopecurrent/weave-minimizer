@@ -2,9 +2,12 @@
 # ledger-test — prove `minimizer ledger` counts verdict memories correctly.
 #
 # It writes three known verdict memories to loom, runs `minimizer ledger`, and
-# checks the report's numbers against them. The namespace is shared, so it
-# measures the DELTA the three writes make over a baseline it reads first, then
-# deletes what it wrote.
+# checks the report's numbers against them. Each verdict carries a worker cost
+# (`worker_tokens`, as `scripts/worker-cost` in the weave writes it), and one of
+# them — a fit verdict — has an escape sibling, so the worker-cost report
+# (worker tokens spent, worker tokens wasted, tokens saved) is exercised too.
+# The namespace is shared, so it measures the DELTA the writes make over a
+# baseline it reads first, then deletes what it wrote.
 #
 # It needs a loom to talk to:
 #
@@ -45,6 +48,13 @@ num() { # num <label> <report-text> — the number on the line whose first field
   printf '%s\n' "$2" | awk -v k="$1" '$1 == k { print $NF }' | head -1
 }
 
+numv() { # numv <label> <report-text> — the number on the line that STARTS WITH <label>.
+  # The worker-cost labels are several words wide, so $1 alone would be
+  # ambiguous ("worker tokens spent" and "worker tokens wasted"); match the
+  # leading words instead.
+  printf '%s\n' "$2" | awk -v k="$1" 'index($0, k) == 1 { print $NF }' | head -1
+}
+
 report() { "$MINIMIZER" ledger; }
 
 STAMP=$(date +%s)-$$
@@ -61,24 +71,30 @@ trap cleanup EXIT
 # --- baseline: what the ledger says before this test writes anything ---
 before=$(report) || fail "ledger exited non-zero on the baseline run"
 if printf '%s' "$before" | grep -q 'no verdicts found'; then
-  b_judged=0 b_fit=0 b_big=0 b_resh=0 b_tok=0
+  b_judged=0 b_fit=0 b_big=0 b_resh=0 b_tok=0 b_spent=0 b_wasted=0 b_esc=0
 else
   b_judged=$(num judged "$before")
   b_fit=$(num fit "$before")
   b_big=$(num too-big "$before")
   b_resh=$(num reshape-needed "$before")
   b_tok=$(num tokens "$before")
+  b_spent=$(numv "worker tokens spent" "$before")
+  b_wasted=$(numv "worker tokens wasted" "$before")
+  b_esc=$(numv "escapes" "$before")
 fi
 ok "baseline read (judged=${b_judged:-0})"
 
-# --- write three known verdict memories ---
-write() { # write <n> <verdict> <tokens>
+# --- write three known verdict memories, each with a worker cost ---
+write() { # write <n> <verdict> <tokens> <worker_tokens>
   key="verdict/ledger-test-$STAMP-$1"
   KEYS="$KEYS $key"
-  # `run` makes each run's value unique: loom refuses to resurrect a value it
-  # has seen deleted, so identical content would be refused on a second run.
-  val=$(jq -nc --arg v "$2" --argjson t "$3" --arg run "$STAMP" \
-    '{verdict: $v, tokens_spent: $t, reasons: ["ledger-test"], run: $run}')
+  # `run` and `request` make each run's value unique: loom merges a value it has
+  # seen before (and near-duplicates), so identical content would be refused or
+  # collapse on a second run.
+  val=$(jq -nc --arg v "$2" --argjson t "$3" --argjson w "$4" --arg run "$STAMP" --arg n "$1" \
+    '{verdict: $v, id: ("ledger-test-" + $n),
+      request: ("a ledger-test request number " + $n + ", judged " + $v),
+      tokens_spent: $t, worker_tokens: $w, reasons: ["ledger-test"], run: $run}')
   resp=$(loom memory.set "$(jq -nc \
     --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$key" --argjson v "$val" \
     '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["ledger-test"]}')")
@@ -86,21 +102,37 @@ write() { # write <n> <verdict> <tokens>
     || fail "could not write $key: $resp"
 }
 
-write 1 fit 100
-write 2 too-big 300
-write 3 reshape-needed 200
-ok "wrote 3 verdict memories"
+write 1 fit 100 1000
+write 2 too-big 300 3000
+write 3 reshape-needed 200 2000
+ok "wrote 3 verdict memories, each with a worker cost"
 
-# --- read back, retrying while the index catches up ---
+# --- an escape sibling for the fit verdict (record 1), so its worker cost
+#     counts as wasted ---
+escape_key="escape/ledger-test-$STAMP-1"
+KEYS="$KEYS $escape_key"
+escape_val=$(jq -nc --arg run "$STAMP" \
+  '{repo: "ledger-test", record_id: "1", source: "ci", run: $run}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$escape_key" --argjson v "$escape_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write $escape_key: $resp"
+ok "wrote an escape sibling for the fit verdict"
+
+# --- read back, retrying while the index and the escape listing catch up ---
 after=""
 attempt=0
-while [ "$attempt" -lt 10 ]; do
+sleep 3
+while [ "$attempt" -lt 30 ]; do
   after=$(report) || fail "ledger exited non-zero after writing verdicts"
-  a_judged=$(num judged "$after")
-  a_judged=${a_judged:-0}
-  [ "$((a_judged - ${b_judged:-0}))" -ge 3 ] && break
+  a_judged=$(num judged "$after"); a_judged=${a_judged:-0}
+  a_esc=$(numv "escapes" "$after"); a_esc=${a_esc:-0}
+  if [ "$((a_judged - ${b_judged:-0}))" -ge 3 ] && [ "$((a_esc - ${b_esc:-0}))" -ge 1 ]; then
+    break
+  fi
   attempt=$((attempt + 1))
-  sleep 2
+  sleep 3
 done
 
 a_judged=$(num judged "$after"); a_judged=${a_judged:-0}
@@ -109,12 +141,18 @@ a_big=$(num too-big "$after"); a_big=${a_big:-0}
 a_resh=$(num reshape-needed "$after"); a_resh=${a_resh:-0}
 a_tok=$(num tokens "$after"); a_tok=${a_tok:-0}
 a_avg=$(num avg "$after")
+a_spent=$(numv "worker tokens spent" "$after"); a_spent=${a_spent:-0}
+a_wasted=$(numv "worker tokens wasted" "$after"); a_wasted=${a_wasted:-0}
+a_esc=$(numv "escapes" "$after"); a_esc=${a_esc:-0}
+a_saved=$(numv "tokens saved" "$after"); a_saved=${a_saved:-0}
 
 d_judged=$((a_judged - b_judged))
 d_fit=$((a_fit - b_fit))
 d_big=$((a_big - b_big))
 d_resh=$((a_resh - b_resh))
 d_tok=$((a_tok - b_tok))
+d_spent=$((a_spent - ${b_spent:-0}))
+d_wasted=$((a_wasted - ${b_wasted:-0}))
 
 [ "$d_judged" -eq 3 ] || fail "judged delta is $d_judged, expected 3"
 [ "$d_fit" -eq 1 ] || fail "fit delta is $d_fit, expected 1"
@@ -122,6 +160,12 @@ d_tok=$((a_tok - b_tok))
 [ "$d_resh" -eq 1 ] || fail "reshape-needed delta is $d_resh, expected 1"
 [ "$d_tok" -eq 600 ] || fail "tokens-spent delta is $d_tok, expected 600"
 ok "counts match: judged +3, fit +1, too-big +1, reshape-needed +1, tokens +600"
+
+# --- the worker cost: spent is the sum of every verdict's worker_tokens, wasted
+#     is the worker cost of the verdicts whose escape sibling exists ---
+[ "$d_spent" -eq 6000 ] || fail "worker tokens spent delta is $d_spent, expected 6000"
+[ "$d_wasted" -eq 1000 ] || fail "worker tokens wasted delta is $d_wasted, expected 1000"
+ok "worker cost matches: spent +6000, wasted +1000 (the escaped fit verdict)"
 
 # --- the reported average must equal the reported total over the judged count ---
 awk -v avg="${a_avg:-0}" -v tok="$a_tok" -v n="$a_judged" 'BEGIN {
@@ -131,6 +175,15 @@ awk -v avg="${a_avg:-0}" -v tok="$a_tok" -v n="$a_judged" 'BEGIN {
   if (d > 0.05) { printf "avg %s does not match %s/%s\n", avg, tok, n; exit 1 }
 }' || fail "avg per judgment does not match tokens spent over judged"
 ok "avg per judgment matches tokens spent / judged ($a_avg)"
+
+# --- tokens saved is the escape count times the average worker cost ---
+awk -v saved="$a_saved" -v esc="$a_esc" -v spent="$a_spent" -v n="$a_judged" 'BEGIN {
+  want = (n > 0) ? esc * spent / n : 0
+  d = saved - want
+  if (d < 0) d = -d
+  if (d > 0.5) { printf "tokens saved %s does not match %s escapes x %s/%s\n", saved, esc, spent, n; exit 1 }
+}' || fail "tokens saved does not match escapes times average worker cost"
+ok "tokens saved matches the escape count times the average worker cost"
 
 # --- the error paths, when no .env would mask them ---
 if [ -f "$HERE/.env" ]; then

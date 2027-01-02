@@ -177,44 +177,33 @@ cmd_ledger() {
   require_tools
   require_loom_env
 
-  # 1. Find the verdict memories. The hears-verdict leaf writes them with a
-  #    memory_key starting `verdict/`; search the namespace for "verdict" and
-  #    keep the keys that carry the prefix.
-  search_body=$(jq -nc \
-    --arg org "$ORG" --arg ns "$NAMESPACE" \
-    '{org: $org, namespace: $ns, query: "verdict", top_k: 200}')
-  loom_call "memory.search" "$search_body" || exit 1
-
-  keys=$(printf '%s\n' "$LOOM_RESP" \
-    | jq -r '.results[]? | select((.memory_key // "") | startswith("verdict/")) | .memory_key')
-
-  if [ -z "$keys" ]; then
-    printf 'no verdicts found\n'
-    exit 0
-  fi
-
-  # 2. Read the value of each verdict in one round-trip. The value is the JSON
-  #    object the leaf wrote: {verdict, tokens_spent, reasons}.
-  keys_json=$(printf '%s\n' "$keys" | jq -R . | jq -sc .)
-  get_body=$(jq -nc \
+  # 1. Every verdict memory in the namespace, in one listing. The hears-verdict
+  #    leaf writes them with a memory_key starting `verdict/`, so a prefix
+  #    listing finds them all; a semantic search can miss some and count a
+  #    partial set. The value rides on each entry.
+  list_body=$(jq -nc \
     --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
-    --argjson keys "$keys_json" \
-    '{org: $org, namespace: $ns, agent: $agent, memory_keys: $keys}')
-  loom_call "memory.bulk_get" "$get_body" || exit 1
+    '{org: $org, namespace: $ns, agent: $agent, prefix: "verdict/", limit: 1000}')
+  loom_call "memory.list" "$list_body" || exit 1
 
-  # 3. One `verdict<TAB>tokens` row per memory whose value parses. The leaf
-  #    writes the value as {verdict, tokens_spent, reasons}; it may also arrive
-  #    wrapped in a stol event envelope, so accept .data.to as a fallback for
-  #    the verdict and .data.tokens_spent for the cost.
+  # 2. One `key<TAB>verdict<TAB>tokens<TAB>worker` row per memory whose value
+  #    parses. The leaf writes the value as {verdict, tokens_spent, reasons}; it
+  #    may also arrive wrapped in a stol event envelope, so accept .data.to as a
+  #    fallback for the verdict and .data.tokens_spent for the cost. The
+  #    worker-cost script adds `worker_tokens` to the same memory, so a verdict
+  #    that has been built carries the worker's own cost too. The key is kept so
+  #    a verdict can be matched to its escape sibling below.
   rows=$(printf '%s\n' "$LOOM_RESP" | jq -r '
-    .results // {}
-    | to_entries[]
-    | (.value.value // empty)
+    .entries[]?
+    | . as $e
+    | ($e.value // empty)
     | select(. != "")
     | ( if type == "string" then (fromjson? // {}) else . end )
     | select(type == "object")
-    | [ (.verdict // .data.verdict // .data.to // .data.record.verdict // "unknown"),
-        ((.tokens_spent // .data.tokens_spent // 0) | tonumber? // 0) ]
+    | [ ($e.memory_key // ""),
+        (.verdict // .data.verdict // .data.to // .data.record.verdict // "unknown"),
+        ((.tokens_spent // .data.tokens_spent // 0) | tonumber? // 0),
+        ((.worker_tokens // .data.worker_tokens // .data.record.worker_tokens // 0) | tonumber? // 0) ]
     | @tsv' 2>/dev/null || true)
 
   if [ -z "$rows" ]; then
@@ -222,15 +211,37 @@ cmd_ledger() {
     exit 0
   fi
 
-  # 4. The report.
-  printf '%s\n' "$rows" | awk -F'\t' -v org="$ORG" -v ns="$NAMESPACE" '
+  # 3. Every escape memory in the namespace, in one listing. An escape is the
+  #    sibling `escape/<repo>/<record-id>` of a fit verdict whose record later
+  #    broke CI, so a verdict is an escape when that sibling key exists.
+  list_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+    '{org: $org, namespace: $ns, agent: $agent, prefix: "escape/", limit: 1000}')
+  loom_call "memory.list" "$list_body" || exit 1
+  escape_keys=$(printf '%s\n' "$LOOM_RESP" | jq -r '.entries[]?.memory_key // empty' | sort -u)
+
+  # 4. The report. Judgments and workers are counted apart: `tokens spent` is
+  #    what the gate spent judging, `worker tokens spent` is what the workers
+  #    spent building. `worker tokens wasted` is the worker cost of the verdicts
+  #    that escaped, a change the gate passed that later proved wrong. `tokens
+  #    saved` estimates what the gate avoided: each escape is one judgment that
+  #    should have stopped the worker, so the average worker cost times the
+  #    number of escapes.
+  printf '%s\n' "$rows" | awk -F'\t' -v org="$ORG" -v ns="$NAMESPACE" -v esc="$escape_keys" '
+    BEGIN {
+      n = split(esc, parts, "\n")
+      for (i = 1; i <= n; i++) if (parts[i] != "") escaped[parts[i]] = 1
+    }
     {
       judged++
-      tok += $2
-      if ($1 == "fit") fit++
-      else if ($1 == "too-big") big++
-      else if ($1 == "reshape-needed") reshaped++
+      tok += $3
+      worker += $4
+      if ($2 == "fit") fit++
+      else if ($2 == "too-big") big++
+      else if ($2 == "reshape-needed") reshaped++
       else other++
+      sib = "escape/" substr($1, 9)
+      if (sib in escaped) { escapes++; wasted += $4 }
     }
     END {
       printf "verdict ledger — %s/%s\n\n", org, ns
@@ -247,6 +258,11 @@ cmd_ledger() {
       } else {
         printf "avg per judgment  0\n"
       }
+      printf "worker tokens spent   %d\n", worker
+      printf "worker tokens wasted  %d\n", wasted
+      printf "escapes               %d\n", escapes + 0
+      avgw = (judged > 0) ? worker / judged : 0
+      printf "tokens saved          %d\n", int(escapes * avgw + 0.5)
     }'
 }
 

@@ -39,6 +39,7 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 | `minimizer escapes <weave>` | finds fit verdicts where CI later failed, returns escape keys |
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
 | `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, replays the escape through the gate to confirm the improvement |
+| `minimizer apply [--accept] [--no-test-gen] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, turns the escape into a test case, prints the result |
 
 All four subcommands are built.
 
@@ -132,12 +133,14 @@ escape memory does not exist, or loom is unreachable, or the model is
 unreachable, or answers an error, or answers content that is not JSON, or the
 proposal memory cannot be written.
 
-### `minimizer apply [--accept] <proposal-id>`
+### `minimizer apply [--accept] [--no-test-gen] <proposal-id>`
 
 Writes an accepted proposal's rule to loom and to the weave's own rules file,
-then runs the weave's tests and prints the result. This is the one subcommand
-that changes anything, so the person's word is the gate: it prints the proposal
-for review and reads `yes` from stdin, or `--accept` takes the word as given.
+then runs the weave's tests, then turns the escape the proposal answers into a
+permanent test case and prints the result. This is the one subcommand that
+changes anything, so the person's word is the gate: it prints the proposal for
+review and reads `yes` from stdin, or `--accept` takes the word as given.
+`--no-test-gen` skips the test-case step.
 
 ```sh
 minimizer apply --accept 1798878446-16776
@@ -159,6 +162,12 @@ tests passed
 
 replaying the escape through the gate: escape/hopecurrent/weave-is-it-too-big/test-escape-1234
 improvement confirmed: the gate now refuses what it used to pass.
+test case  D:/hopecurrent/weave-is-it-too-big/cases/escape-1.json
+
+confirming the new case: stol test cases/*.json (in D:/hopecurrent/weave-is-it-too-big)
+
+the new case passed
+committed the test case to D:/hopecurrent/weave-is-it-too-big
 ```
 
 How it reads:
@@ -189,6 +198,23 @@ How it reads:
   `too-big` or `reshape-needed` means the gate now refuses what it used to pass,
   and the improvement is confirmed; a verdict of `fit` means it still passes the
   request, and the improvement is NOT confirmed.
+- **The test case.** Unless `--no-test-gen`, it then turns the escape this
+  proposal answers into a permanent test case. It reads the escape memory the
+  proposal names, takes the request text and the record id from it, and writes
+  `<WEAVE_DIR>/cases/escape-<record-id>.json` as
+  `{id, request, expect, via, from}` — the case's name, the request, the verdict
+  the gate must now give, `via: minimizer-apply`, and the escape key it came from.
+  The expected verdict is the escape's own `new_verdict` (what a replay recorded
+  after the rule was applied), or `not-fit` when the escape carries none, because
+  an escape is a fit verdict that no longer fits. It prints the path as
+  `test case  …`, then runs the weave's tests again to confirm the new case
+  passes. When they pass, it commits the case to the weave's repository with
+  `git`; when they do not, or the weave is not a git checkout, it prints the
+  `git add … && git commit …` to run by hand. A case that is not valid JSON is
+  never committed. The case is the minimizer's own shape, not a weave's: a weave
+  reads its cases with `stol test`, whose stricter schema a minimizer case does
+  not satisfy, so the case is a record of the escape that an operator runs, not
+  a case `stol` itself reads.
 
 Exit codes: `0` on success, and `0` when the weave's tests fail, because the
 rule is committed and the failure is a warning, and the replay is what decides
@@ -279,6 +305,8 @@ cannot be reached, or answers non-2xx.
 - `WEAVE_HOST_FILE` — the gate's threading, the JSON `stol --host` serves during
   `apply`'s replay. Used by `apply`; it defaults to the one `*.json` beside the
   weave's document in `WEAVE_DIR`.
+  `stol test cases/*.json`, run in `WEAVE_DIR`. It is run twice: once as the
+  rule's regression, and once to confirm the generated test case passes.
 
 A `.env` beside the script is sourced first, if present. `.env` is gitignored;
 copy `.env.example` to start one.
@@ -324,6 +352,15 @@ exits `0`, and that a decline or a missing proposal exits `1`. A mock `stol` on
 `PATH` answers a fixed verdict, so no real model is reached. It works against a
 test repo tag of its own and deletes everything it wrote. Both tests need the
 same loom:
+`test/apply-test` writes one proposal memory, one escape memory and one rules
+document to loom, lays out a small weave checkout with a `guidelines/rules.md`
+and a mock test command, runs `minimizer apply --accept`, and checks that the
+rule landed in loom and in the file, that the test ran, that a failing test warns
+but still exits `0`, that a decline or a missing proposal exits `1`, that a test
+case file is generated from the escape and is valid JSON with the escape's
+request and new verdict, and that `--no-test-gen` skips it. It works against
+a test repo tag of its own and deletes everything it wrote. Both tests need the same
+loom:
 
 ```sh
 export CLICKHOUSE_LOOM_URL=http://localhost:7777

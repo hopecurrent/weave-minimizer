@@ -418,6 +418,10 @@ cmd_propose() {
   found=$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')
   [ "$found" = "true" ] || die "no escape memory at $escape_key"
   escape_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
+  # The value may be a JSON string (double-encoded) or the object itself.
+  if printf '%s' "$escape_json" | jq -e 'type == "string"' >/dev/null 2>&1; then
+    escape_json=$(printf '%s' "$escape_json" | jq -r '.')
+  fi
 
   # 2. The current rules: every document tagged `rules:<repo>`. The same
   #    read the ledger and apply use, so the three cannot drift.
@@ -889,6 +893,10 @@ $rule"
   found=$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')
   [ "$found" = "true" ] || die "no escape memory at $escape_key"
   escape_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
+  # The value may be a JSON string (double-encoded) or the object itself.
+  if printf '%s' "$escape_json" | jq -e 'type == "string"' >/dev/null 2>&1; then
+    escape_json=$(printf '%s' "$escape_json" | jq -r '.')
+  fi
   request=$(printf '%s' "$escape_json" | jq -r '.request // .change // .sentence // empty')
   [ -n "$request" ] || die "the escape at $escape_key carries no request, so nothing can be replayed"
 

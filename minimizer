@@ -3,7 +3,8 @@
 #
 # It reads what the weaves wrote and prints what they cost. Subcommands:
 # ledger     — every verdict memory in loom, summarised as a cost report
-# escapes    — the fit verdicts whose record later broke CI
+# escapes    — the fit verdicts whose record later broke CI, or, with
+#              --source session, the standalone session escapes
 # propose    — read one escape and the current rules, ask the model for one rule change
 # apply      — write an accepted proposal's rule to loom and the repo, run the weave's tests,
 #              then replay the escape through the gate to confirm it now refuses it
@@ -12,6 +13,7 @@
 #
 #     minimizer ledger
 #     minimizer escapes <repo>
+#     minimizer escapes --source session
 #     minimizer propose <escape-key>
 #     minimizer apply [--accept] [--no-test-gen] <proposal-id>
 #
@@ -95,6 +97,7 @@ usage: minimizer <subcommand> [args...]
 subcommands:
   ledger                       read every verdict memory from loom, print the cost report
   escapes <repo>               the fit verdicts whose record later broke CI
+  escapes --source session     the standalone session escapes, with no verdict join
   propose <escape-key>         read one escape and the current rules, ask the model for one rule change
   apply [--accept] <proposal-id>  write an accepted proposal's rule to loom and the repo, run the tests, replay the escape
   apply [--accept] [--no-test-gen] <proposal-id>
@@ -266,12 +269,103 @@ cmd_ledger() {
     }'
 }
 
-# escapes <repo> — every fit verdict for a repository whose record later broke
-# CI. The leaf writes each judgment under `verdict/<repo>/<record-id>`; when the
-# worker's build later fails for that record it writes `escape/<repo>/<record-id>`
-# beside it, so an escape is a fit verdict with that sibling key.
+# cmd_escapes_session — every standalone session escape in loom, listed directly.
+# A session escape is a correction an agent writes for itself in the turn it was
+# corrected; it has no fit verdict and no CI sibling to join against, so this
+# mode skips the verdict lookup entirely and reads `escape/session/` directly.
+cmd_escapes_session() {
+  require_tools
+  require_loom_env
+
+  # 1. Every session escape memory, with its value, in one prefix listing.
+  list_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+    '{org: $org, namespace: $ns, agent: $agent, prefix: "escape/session/", limit: 1000}')
+  loom_call "memory.list" "$list_body" || exit 1
+
+  # 2. One row an escape: its key and the four fields the convention carries.
+  #    The value may be a JSON string (double-encoded) or the object itself; a
+  #    value that will not parse is skipped. A missing field prints a placeholder
+  #    rather than dropping the row, so a malformed escape stays visible. The
+  #    tagged time is the value's own `tagged_at`, falling back to the memory's
+  #    created_at when the value carries none.
+  rows=$(printf '%s\n' "$LOOM_RESP" | jq -r '
+    .entries[]? as $e
+    | ($e.memory_key // "") as $key
+    | select($key | startswith("escape/session/"))
+    | ($e.value // empty) as $v
+    | ( if $v == "" then {} elif ($v | type) == "string" then ($v | fromjson? // {}) else $v end ) as $val
+    | select(($val | type) == "object")
+    | [ $key,
+        (($val.what_was_wrong // "") | tostring | gsub("[\\n\\t]"; " ")),
+        (($val.correction // "") | tostring | gsub("[\\n\\t]"; " ")),
+        (($val.context // "") | tostring | gsub("[\\n\\t]"; " ")),
+        (($val.tagged_at // $e.created_at // "") | tostring | gsub("[\\n\\t]"; " "))
+      ]
+    | @tsv' 2>/dev/null | tr -d '\r' || true)
+
+  # 3. An empty listing is the whole no-escapes answer: print the line and stop
+  #    before awk, because a lone blank line would otherwise read as one row.
+  if [ -z "$rows" ]; then
+    printf 'no session escapes found\n'
+    exit 0
+  fi
+
+  # 4. The report.
+  printf '%s\n' "$rows" | awk -F'\t' '
+    {
+      found++
+      line[found] = sprintf("%s\n  what_was_wrong  %s\n  correction      %s\n  context         %s\n  tagged_at       %s",
+        $1, ($2 == "" ? "(none)" : $2), ($3 == "" ? "(none)" : $3),
+        ($4 == "" ? "(none)" : $4), ($5 == "" ? "(unknown)" : $5))
+    }
+    END {
+      if (found == 0) {
+        printf "no session escapes found\n"
+        exit 0
+      }
+      printf "session escapes\n\n"
+      for (i = 1; i <= found; i++) printf "%s\n\n", line[i]
+      printf "total session escapes  %d\n", found
+    }'
+}
+
+# escapes [--source session] <repo> — the escapes.
+#
+#   --source session   every standalone session escape, listed directly (no
+#                      verdict join; sessions have no fit verdict sibling).
+#   <repo> (default)   every fit verdict for a repository whose record later
+#                      broke CI. The leaf writes each judgment under
+#                      `verdict/<repo>/<record-id>`; when the worker's build
+#                      later fails for that record it writes
+#                      `escape/<repo>/<record-id>` beside it, so an escape is a
+#                      fit verdict with that sibling key.
 cmd_escapes() {
-  repo=${1:-}
+  repo=""
+  source="ci"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --source)
+        shift
+        source=${1:-}
+        [ -n "$source" ] || die "escapes --source needs a value: session"
+        ;;
+      --source=*) source=${1#--source=} ;;
+      -*) die "no such flag: $1" ;;
+      *) repo=$1 ;;
+    esac
+    shift
+  done
+
+  case "$source" in
+    session)
+      cmd_escapes_session
+      return 0
+      ;;
+    ci) ;;
+    *) die "no such source: $source (the sources are ci and session)" ;;
+  esac
+
   [ -n "$repo" ] || die "escapes needs a repository, e.g. minimizer escapes hopecurrent/weave-is-it-too-big"
   require_tools
   require_loom_env
@@ -294,7 +388,8 @@ cmd_escapes() {
   escapes=$LOOM_RESP
 
   escaped_ids=$(printf '%s\n' "$escapes" | jq -r --arg prefix "$escape_prefix" \
-    '.entries[]? | (.memory_key // "") | select(startswith($prefix)) | ltrimstr($prefix)' 2>/dev/null || true)
+    '.entries[]? | (.memory_key // "") | select(startswith($prefix)) | ltrimstr($prefix)' 2>/dev/null \
+    | tr -d '\r' || true)
 
   fit_rows=$(printf '%s\n' "$verdicts" | jq -r --arg prefix "$verdict_prefix" '
     .entries[]? as $e
@@ -314,7 +409,7 @@ cmd_escapes() {
         ( (.judged_at // .judged // .judgedAt // .time // .data.time // $e.created_at // "")
           | tostring )
       ]
-    | @tsv' 2>/dev/null || true)
+    | @tsv' 2>/dev/null | tr -d '\r' || true)
 
   printf '%s\n' "$fit_rows" | awk -F'\t' -v esc="$escaped_ids" -v repo="$repo" '
     BEGIN {

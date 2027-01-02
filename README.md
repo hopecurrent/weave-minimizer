@@ -37,6 +37,7 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 |---|---|
 | `minimizer ledger` | lists loom verdict memories, prints judgment and worker cost (spent, wasted, saved) |
 | `minimizer escapes <weave>` | finds fit verdicts where CI later failed, returns escape keys |
+| `minimizer escapes --source session` | lists the standalone session escapes directly, with no verdict join |
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
 | `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, replays the escape through the gate to confirm the improvement |
 | `minimizer apply [--accept] [--no-test-gen] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, turns the escape into a test case, prints the result |

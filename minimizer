@@ -5,12 +5,13 @@
 # ledger     — every verdict memory in loom, summarised as a cost report
 # escapes    — the fit verdicts whose record later broke CI
 # propose    — read one escape and the current rules, ask the model for one rule change
-# apply      — write an accepted proposal's rule to loom and the repo, run the weave's tests
+# apply      — write an accepted proposal's rule to loom and the repo, run the
+#              weave's tests, and turn the escape into a permanent test case
 #
 #     minimizer ledger
 #     minimizer escapes <repo>
 #     minimizer propose <escape-key>
-#     minimizer apply [--accept] <proposal-id>
+#     minimizer apply [--accept] [--no-test-gen] <proposal-id>
 #
 # Configuration comes from the environment (a .env beside this script is
 # sourced first, if present):
@@ -62,6 +63,17 @@ die() {
   exit 1
 }
 
+# native_path <path> — the path as a native program (git, jq) reads it. Under
+# MSYS a bash path like /tmp/x is not what a native program means, so hand it the
+# mixed form cygpath -m gives. Without cygpath, the path is returned as it is.
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1" 2>/dev/null || printf '%s' "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 usage() {
   cat >&2 <<'EOF'
 usage: minimizer <subcommand> [args...]
@@ -70,7 +82,9 @@ subcommands:
   ledger                       read every verdict memory from loom, print the cost report
   escapes <repo>               the fit verdicts whose record later broke CI
   propose <escape-key>         read one escape and the current rules, ask the model for one rule change
-  apply [--accept] <proposal-id>  write an accepted proposal's rule to loom and the repo, run the tests
+  apply [--accept] [--no-test-gen] <proposal-id>
+                               write an accepted proposal's rule to loom and the repo, run the tests,
+                               and (unless --no-test-gen) turn the escape into a permanent test case
 
 environment:
   CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger, escapes, propose and apply)
@@ -451,22 +465,115 @@ CURRENT RULES ($rules_tag)$rules_text"
   printf '\nraw\n%s\n' "$proposal"
 }
 
-# apply [--accept] <proposal-id> — write an accepted proposal's rule to loom and
-# to the weave's own rules file, then run the weave's tests. The person's move
-# is the accept: without --accept the prompt is read and only "yes" goes on.
+# generate_test_case <proposal-json> <weave-dir> <test-cmd> — read the escape the
+# proposal answers and write a permanent test case for it under the weave's cases
+# directory, then run the weave's tests to confirm the new case passes. When the
+# case passes, commit it to the weave's repository; when it does not (or the
+# weave is not a git checkout), print how to commit it by hand. A case is the
+# minimizer's own shape, not a weave's: the escape's request, the verdict the gate
+# must give now the rule is applied, how it was made, and the escape it answers.
+generate_test_case() {
+  proposal_json=$1
+  weave_dir=$2
+  test_cmd=$3
+
+  # The escape the proposal answers. propose writes its key on the proposal value.
+  escape_key=$(printf '%s' "$proposal_json" | jq -r '.escape // .data.escape // empty')
+  if [ -z "$escape_key" ]; then
+    printf 'no test case generated: the proposal names no escape\n' >&2
+    return 0
+  fi
+
+  # 1. The escape memory, whole: the request text and the record id come from it.
+  get_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg k "$escape_key" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_key: $k}')
+  loom_call "memory.get" "$get_body" || return 0
+  if [ "$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')" != "true" ]; then
+    printf 'no test case generated: no escape memory at %s\n' "$escape_key" >&2
+    return 0
+  fi
+  escape_val=$(printf '%s' "$LOOM_RESP" | jq -c '.value
+    | ( if type == "string" then (fromjson? // {}) else . end )')
+
+  request=$(printf '%s' "$escape_val" | jq -r '.request // .change // .sentence // empty')
+  record_id=$(printf '%s' "$escape_val" | jq -r '.record_id // empty')
+  # The record id is the last segment of the escape key when the value carries none.
+  [ -n "$record_id" ] || record_id=${escape_key##*/}
+  # The verdict the gate gives now the rule is applied. A replay writes it on the
+  # escape as `new_verdict`; without one the gate's refusal is the default, because
+  # an escape is a fit verdict that no longer fits.
+  new_verdict=$(printf '%s' "$escape_val" | jq -r '.new_verdict // .verdict_after // "not-fit"')
+
+  if [ -z "$request" ]; then
+    printf 'no test case generated: the escape at %s carries no request\n' "$escape_key" >&2
+    return 0
+  fi
+
+  case_id="escape-$record_id"
+  case_dir="$weave_dir/cases"
+  case_file="$case_dir/$case_id.json"
+  mkdir -p "$case_dir"
+
+  # 2. The case file.
+  jq -n \
+    --arg id "$case_id" --arg request "$request" --arg expect "$new_verdict" \
+    --arg via "minimizer-apply" --arg from "$escape_key" \
+    '{id: $id, request: $request, expect: $expect, via: $via, from: $from}' >"$case_file"
+  printf '\ntest case  %s\n' "$case_file"
+
+  # 3. Confirm the case: it must be JSON, and the weave's tests must pass with it.
+  if ! jq -e . >/dev/null 2>&1 <"$case_file"; then
+    printf 'warning: the test case is not valid JSON; not committed\n' >&2
+    return 0
+  fi
+
+  printf '\nconfirming the new case: %s (in %s)\n\n' "$test_cmd" "$weave_dir"
+  confirm_status=0
+  (cd "$weave_dir" && eval "$test_cmd") || confirm_status=$?
+
+  if [ "$confirm_status" -ne 0 ]; then
+    printf '\nthe new case did not pass; not committed\n' >&2
+    printf 'commit it by hand once it passes:\n' >&2
+    printf '  git -C %s add %s && git -C %s commit -m "test: escape %s"\n' \
+      "$weave_dir" "$case_file" "$weave_dir" "$record_id" >&2
+    return 0
+  fi
+  printf '\nthe new case passed\n'
+
+  # 4. Commit it to the weave's repository, so the case is permanent.
+  weave_native=$(native_path "$weave_dir")
+  if git -C "$weave_native" rev-parse --git-dir >/dev/null 2>&1 \
+    && git -C "$weave_native" add "$(native_path "$case_file")" \
+    && git -C "$weave_native" commit -q -m "test: escape $record_id (from $escape_key)"; then
+    printf 'committed the test case to %s\n' "$weave_dir"
+  else
+    printf 'could not commit the test case; commit it by hand:\n' >&2
+    printf '  git -C %s add %s && git -C %s commit -m "test: escape %s"\n' \
+      "$weave_dir" "$case_file" "$weave_dir" "$record_id" >&2
+  fi
+  return 0
+}
+
+# apply [--accept] [--no-test-gen] <proposal-id> — write an accepted proposal's
+# rule to loom and to the weave's own rules file, then run the weave's tests, then
+# turn the escape into a permanent test case (unless --no-test-gen). The person's
+# move is the accept: without --accept the prompt is read and only "yes" goes on.
 # Exit 0 even when the tests fail, because the rule is committed by then and the
 # owner can revert it; the failure is a warning, not a rollback.
 cmd_apply() {
   accept=0
+  no_test_gen=0
   proposal_arg=""
   for arg in "$@"; do
     case "$arg" in
       --accept) accept=1 ;;
+      --no-test-gen) no_test_gen=1 ;;
       -*) die "no such flag: $arg" ;;
       *) proposal_arg=$arg ;;
     esac
   done
-  [ -n "$proposal_arg" ] || die "usage: minimizer apply [--accept] <proposal-id>"
+  [ -n "$proposal_arg" ] || die "usage: minimizer apply [--accept] [--no-test-gen] <proposal-id>"
   require_tools
   require_loom_env
   [ -n "${WEAVE_REPO:-}" ] || die "WEAVE_REPO is not set (the proposal key is built from it)"
@@ -573,9 +680,17 @@ $rule"
 
   if [ "$test_status" -eq 0 ]; then
     printf '\ntests passed\n'
+  else
+    printf '\nwarning: the tests failed (exit %s). the rule is committed; if it caused the regression, revert it.\n' "$test_status"
+  fi
+
+  # 5. The escape becomes a permanent test case, unless --no-test-gen skips it.
+  if [ "$no_test_gen" -eq 1 ]; then
+    printf '\ntest-case generation skipped (--no-test-gen)\n'
     exit 0
   fi
-  printf '\nwarning: the tests failed (exit %s). the rule is committed; if it caused the regression, revert it.\n' "$test_status"
+  generate_test_case "$proposal_json" "$WEAVE_DIR" "$test_cmd"
+
   exit 0
 }
 

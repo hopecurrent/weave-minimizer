@@ -42,6 +42,12 @@ PROPOSAL_KEY="proposal/$TEST_REPO/$PROPOSAL_ID"
 RULES_TAG="rules:$TEST_REPO"
 RULES_URI="apply-test/rules-$STAMP.md"
 
+# The escape the proposal answers. apply reads it to build a test case, so the
+# test writes one, and the case it generates is checked below.
+ESCAPE_KEY="escape/$TEST_REPO/seed-$STAMP"
+ESCAPE_REQUEST='Add a config file reader to the size_of function'
+ESCAPE_VERDICT='too-big'
+
 # The rule the proposal asks to apply, and the rules document it joins.
 NEW_RULE='A change request that both renames an option and adds a flag is too big: one purpose is one lane.'
 OLD_RULE='A change request that touches two parts is too big: one purpose is one lane.'
@@ -61,6 +67,8 @@ loom() { # loom <op> <json-body> — POST, print the answer.
 
 cleanup() {
   loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$PROPOSAL_KEY" \
+    '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" \
     '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
   loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
     '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
@@ -83,7 +91,7 @@ ok "wrote rules document tagged $RULES_TAG"
 # The propose subcommand writes exactly this shape: the model's {action, rule,
 # reason} plus the escape it answers. The test writes it by hand.
 proposal_val=$(jq -nc \
-  --arg rule "$NEW_RULE" --arg esc "escape/$TEST_REPO/seed-$STAMP" \
+  --arg rule "$NEW_RULE" --arg esc "$ESCAPE_KEY" \
   '{action: "add", rule: $rule,
     reason: "The escape asked for a rename and a new flag at once, and the gate said fit.",
     escape: $esc}')
@@ -93,6 +101,20 @@ resp=$(loom memory.set "$(jq -nc \
 printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
   || fail "could not write the proposal memory: $resp"
 ok "wrote proposal memory $PROPOSAL_KEY"
+
+# --- write the escape the proposal answers, as escape-writer stores it ---
+# The value is the event as a JSON string; the record id is the last part of the
+# key, and `new_verdict` is the verdict the gate gives now the rule is applied.
+escape_val=$(jq -nc \
+  --arg repo "$TEST_REPO" --arg rec "seed-$STAMP" --arg req "$ESCAPE_REQUEST" --arg nv "$ESCAPE_VERDICT" \
+  '{repo: $repo, record_id: $rec, request: $req, source: "ci",
+    ci_failure: {url: "https://example.test/run/1", test: "t", error: "e"}, new_verdict: $nv}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" --arg v "$escape_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the escape memory: $resp"
+ok "wrote escape memory $ESCAPE_KEY"
 
 # --- lay out the weave's checkout and its own rules file ---
 mkdir -p "$WEAVE_DIR/guidelines"
@@ -177,6 +199,39 @@ ok "the loom rules document carries the new rule"
 [ -f "$TMP/test-ran" ] || fail "the weave's test command did not run"
 printf '%s\n' "$out" | grep -q "tests passed" || fail "apply did not report tests passing"
 ok "the weave's test command ran and passed"
+
+# --- the test case apply generated from the escape ---
+# After the rule is applied, apply turns the escape into a permanent test case
+# under the weave's cases directory. It must be a valid JSON file, carry the
+# escape's request and the new verdict, and say how it was made.
+case_file="$WEAVE_DIR/cases/escape-seed-$STAMP.json"
+[ -f "$case_file" ] || fail "apply did not generate a test case file at $case_file"
+jq -e . <"$case_file" >/dev/null 2>&1 || fail "the generated test case is not valid JSON"
+[ "$(jq -r .id <"$case_file")" = "escape-seed-$STAMP" ] \
+  || fail "the case id is wrong: $(jq -r .id <"$case_file")"
+[ "$(jq -r .request <"$case_file")" = "$ESCAPE_REQUEST" ] \
+  || fail "the case request is wrong: $(jq -r .request <"$case_file")"
+[ "$(jq -r .expect <"$case_file")" = "$ESCAPE_VERDICT" ] \
+  || fail "the case expect is wrong: $(jq -r .expect <"$case_file")"
+[ "$(jq -r .via <"$case_file")" = "minimizer-apply" ] \
+  || fail "the case via is wrong: $(jq -r .via <"$case_file")"
+[ "$(jq -r .from <"$case_file")" = "$ESCAPE_KEY" ] \
+  || fail "the case from is wrong: $(jq -r .from <"$case_file")"
+printf '%s\n' "$out" | grep -q "test case  $case_file" \
+  || fail "apply did not print the test case path; output was:\n$out"
+ok "apply generated a valid test case at $case_file"
+
+# --- --no-test-gen: the case is not generated, and the step is reported skipped ---
+rm -f "$case_file"
+set +e
+out=$(run_apply --accept --no-test-gen "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+[ "$status" -eq 0 ] || fail "--no-test-gen should exit 0, got $status"
+[ ! -f "$case_file" ] || fail "--no-test-gen still generated a test case"
+printf '%s\n' "$out" | grep -q "test-case generation skipped (--no-test-gen)" \
+  || fail "--no-test-gen did not report the skip; output was:\n$out"
+ok "--no-test-gen skips test-case generation"
 
 # --- a failing test: apply still exits 0 and warns, because the rule is committed ---
 set +e

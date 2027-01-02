@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # minimizer — the harness over the weaves. One CLI, one script.
 #
-# It reads what the weaves wrote and prints what they cost. Today it knows one
-# subcommand, `ledger`, which reads every verdict memory in loom and prints the
-# cost report. `escapes`, `propose` and `apply` come later (see LANES.md).
+# It reads what the weaves wrote and prints what they cost. It knows two
+# subcommands: `ledger`, which reads every verdict memory in loom and prints the
+# cost report, and `escapes`, which finds the fit verdicts whose record later
+# broke CI. `propose` and `apply` come later (see LANES.md).
 #
 #     minimizer ledger
+#     minimizer escapes <repo>
 #
 # Configuration comes from the environment (a .env beside this script is
 # sourced first, if present):
@@ -52,10 +54,11 @@ usage: minimizer <subcommand> [args...]
 
 subcommands:
   ledger                 read every verdict memory from loom, print the cost report
+  escapes <repo>         the fit verdicts whose record later broke CI
 
 environment:
-  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger)
-  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger)
+  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger and escapes)
+  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger and escapes)
   MODEL_URL               the model base URL (read; used by later subcommands)
   MODEL_KEY               the model key (read; used by later subcommands)
 
@@ -190,11 +193,100 @@ cmd_ledger() {
     }'
 }
 
+# escapes <repo> — every fit verdict for a repository whose record later broke
+# CI. The leaf writes each judgment under `verdict/<repo>/<record-id>`; when the
+# worker's build later fails for that record it writes `escape/<repo>/<record-id>`
+# beside it, so an escape is a fit verdict with that sibling key.
+cmd_escapes() {
+  repo=${1:-}
+  [ -n "$repo" ] || die "escapes needs a repository, e.g. minimizer escapes hopecurrent/weave-is-it-too-big"
+  require_tools
+  require_loom_env
+
+  verdict_prefix="verdict/$repo/"
+  escape_prefix="escape/$repo/"
+
+  # 1. Every verdict memory for this repo, with its value, in one listing. The
+  #    values are written by the hears-verdict leaf under its own agent, so the
+  #    read is made under the wildcard agent.
+  list_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg prefix "$verdict_prefix" \
+    '{org: $org, namespace: $ns, agent: $agent, prefix: $prefix, limit: 1000}')
+  loom_call "memory.list" "$list_body" || exit 1
+  verdicts=$LOOM_RESP
+
+  # 2. Every escape memory for this repo, same shape.
+  list_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg prefix "$escape_prefix" \
+    '{org: $org, namespace: $ns, agent: $agent, prefix: $prefix, limit: 1000}')
+  loom_call "memory.list" "$list_body" || exit 1
+  escapes=$LOOM_RESP
+
+  # 3. The record-ids that carry an escape beside them, one per line.
+  escaped_ids=$(printf '%s\n' "$escapes" | jq -r --arg prefix "$escape_prefix" \
+    '.entries[]? | (.memory_key // "") | select(startswith($prefix)) | ltrimstr($prefix)' 2>/dev/null || true)
+
+  # 4. One `record-id<TAB>request<TAB>files<TAB>tokens<TAB>judged` row per fit
+  #    verdict whose value parses. The value is the JSON object the leaf wrote;
+  #    it may also arrive wrapped in a stol event envelope, so accept .data.to
+  #    for the verdict, .data.time for the moment, and the listing's created_at
+  #    as the last fallback for it.
+  fit_rows=$(printf '%s\n' "$verdicts" | jq -r --arg prefix "$verdict_prefix" '
+    .entries[]? as $e
+    | ($e.memory_key // "") as $key
+    | select($key | startswith($prefix))
+    | ($e.value // empty)
+    | ( if type == "string" then (fromjson? // {}) else . end )
+    | select(type == "object")
+    | ( .verdict // .data.verdict // .data.to // .data.record.verdict // "" ) as $verdict
+    | select($verdict == "fit")
+    | [ ($key | ltrimstr($prefix)),
+        ( (.request // .data.request // .data.record.request // .data.record.brief // "")
+          | tostring | gsub("[\\n\\t]"; " ") ),
+        ( (.files // .data.files // .data.record.files // $e.files // [])
+          | if type == "array" then join(" ") else tostring end ),
+        ( (.tokens_spent // .data.tokens_spent // .data.record.tokens_spent // 0) | tostring ),
+        ( (.judged_at // .judged // .judgedAt // .time // .data.time // $e.created_at // "")
+          | tostring )
+      ]
+    | @tsv' 2>/dev/null || true)
+
+  # 5. The report. A fit verdict is an escape when its record-id is in the
+  #    escape set; the counts close it.
+  printf '%s\n' "$fit_rows" | awk -F'\t' -v esc="$escaped_ids" -v repo="$repo" '
+    BEGIN {
+      n = split(esc, parts, "\n")
+      for (i = 1; i <= n; i++) if (parts[i] != "") escaped[parts[i]] = 1
+    }
+    {
+      total++
+      id = $1
+      if (id in escaped) {
+        found++
+        line[found] = sprintf("%s\n  request   %s\n  files     %s\n  tokens    %s\n  judged    %s",
+          id, ($2 == "" ? "(none)" : $2), ($3 == "" ? "(none)" : $3), $4,
+          ($5 == "" ? "(unknown)" : $5))
+      }
+    }
+    END {
+      if (found == 0) {
+        printf "no escapes found for %s\n", repo
+        exit 0
+      }
+      printf "escapes — %s\n\n", repo
+      for (i = 1; i <= found; i++) printf "%s\n\n", line[i]
+      printf "fit verdicts      %d\n", total
+      printf "escapes           %d\n", found
+      printf "escape rate       %d%%\n", found * 100 / total
+    }'
+}
+
 op=${1:-}
 shift 2>/dev/null || true
 
 case "$op" in
   ledger) cmd_ledger "$@" ;;
+  escapes) cmd_escapes "$@" ;;
   -h | --help | help)
     usage
     exit 0

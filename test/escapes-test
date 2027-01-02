@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# escapes-test — prove `minimizer escapes <repo>` finds the fit verdicts whose
+# record carries an escape sibling, and reports the counts.
+#
+# It writes known verdict memories and escape siblings under a repository named
+# per run, runs `minimizer escapes` for it, and checks the report. A second,
+# empty repository proves the "no escapes found" path. Everything it writes is
+# deleted on exit.
+#
+# It needs a loom to talk to:
+#
+#     CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#     CLICKHOUSE_LOOM_TOKEN   a token with writer and viewer over engineering
+#
+# Requires: bash, curl, jq.
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+MINIMIZER="$HERE/minimizer"
+PROG=$(basename "$0")
+
+fail() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+
+ok() { printf 'ok  %s\n' "$1"; }
+
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || fail "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || fail "CLICKHOUSE_LOOM_TOKEN is not set"
+command -v curl >/dev/null 2>&1 || fail "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || fail "jq is not on PATH"
+
+ORG=hopecurrent
+NS=engineering
+AGENT=escapes-test
+
+loom() { # loom <op> <json-body> — POST, print the answer.
+  curl -sS -m 20 -X POST "${CLICKHOUSE_LOOM_URL%/}/v1/$1" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$2"
+}
+
+STAMP=$(date +%s)-$$
+REPO="escapes-test-$STAMP"
+EMPTY="escapes-test-empty-$STAMP"
+KEYS=""
+cleanup() {
+  for k in $KEYS; do
+    loom memory.delete "$(jq -nc \
+      --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$k" \
+      '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  done
+}
+trap cleanup EXIT
+
+write() { # write <key> <value-json> — set a memory, remember the key for cleanup.
+  key=$1
+  # `_test_key` makes each value unique: loom merges a value it has seen before,
+  # so identical escape siblings would collapse into one and the count would lie.
+  val=$(printf '%s' "$2" | jq -c --arg k "$key" '. + {_test_key: $k}')
+  KEYS="$KEYS $key"
+  resp=$(loom memory.set "$(jq -nc \
+    --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$key" --argjson v "$val" \
+    '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v}')")
+  printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+    || fail "could not write $key: $resp"
+}
+
+# --- verdicts: four fit (rec-1, rec-2, rec-4, rec-5), one too-big (rec-3) ---
+# Each value is a loom memory the hears-verdict leaf could write: a plain object
+# for most, and a stol event envelope for rec-4, so the fallback is read too.
+write "verdict/$REPO/rec-1" "$(jq -nc \
+  '{verdict:"fit", request:"add a retry helper", files:["src/a.ts","src/b.ts"], tokens_spent:120, judged_at:"2027-01-01T09:00:00Z"}')"
+write "verdict/$REPO/rec-2" "$(jq -nc \
+  '{verdict:"fit", request:"rename the column", files:["src/c.ts"], tokens_spent:80, judged_at:"2027-01-01T09:05:00Z"}')"
+write "verdict/$REPO/rec-3" "$(jq -nc \
+  '{verdict:"too-big", request:"rewrite the parser", files:["src/d.ts"], tokens_spent:300, judged_at:"2027-01-01T09:10:00Z"}')"
+write "verdict/$REPO/rec-4" "$(jq -nc \
+  '{specversion:"1.0", id:"rec-4", source:"is-it-too-big", type:"stol.record.said", time:"2027-01-01T09:15:00Z", data:{from:"holds-the-shape", to:"fit", record:{request:"split the module", files:["src/e.ts"], tokens_spent:150}}}')"
+write "verdict/$REPO/rec-5" "$(jq -nc \
+  '{verdict:"fit", request:"widen the signature", files:["src/f.ts"], tokens_spent:90, judged_at:"2027-01-01T09:20:00Z"}')"
+
+# --- escape siblings: rec-1 and rec-4 later broke CI, the rest did not ---
+write "escape/$REPO/rec-1" "$(jq -nc '{escape:true, ci:"failed", reason:"ci-red"}')"
+write "escape/$REPO/rec-4" "$(jq -nc '{escape:true, ci:"failed", reason:"ci-red"}')"
+
+# --- a second repository whose one fit verdict has no escape ---
+write "verdict/$EMPTY/rec-1" "$(jq -nc \
+  '{verdict:"fit", request:"a lone fit", files:["src/g.ts"], tokens_spent:50, judged_at:"2027-01-01T09:30:00Z"}')"
+ok "wrote 5 verdicts and 2 escapes under $REPO"
+
+# --- the report, retrying while the index catches up ---
+report=""
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+  report=$("$MINIMIZER" escapes "$REPO") || fail "escapes exited non-zero"
+  printf '%s\n' "$report" | grep -q 'split the module' && break
+  attempt=$((attempt + 1))
+  sleep 2
+done
+
+printf '%s\n' "$report"
+
+# --- the two escapes, with their fields ---
+printf '%s\n' "$report" | grep -q '^rec-1$' || fail "escape rec-1 is not listed"
+printf '%s\n' "$report" | grep -q '^rec-4$' || fail "escape rec-4 is not listed"
+printf '%s\n' "$report" | grep -q 'add a retry helper' || fail "rec-1 request text is missing"
+printf '%s\n' "$report" | grep -q 'src/a.ts' || fail "rec-1 files are missing"
+printf '%s\n' "$report" | grep -q '120' || fail "rec-1 tokens_spent is missing"
+printf '%s\n' "$report" | grep -q '2027-01-01T09:00:00Z' || fail "rec-1 judged time is missing"
+printf '%s\n' "$report" | grep -q 'split the module' || fail "rec-4 request text (envelope) is missing"
+printf '%s\n' "$report" | grep -q '2027-01-01T09:15:00Z' || fail "rec-4 judged time (envelope) is missing"
+ok "both escapes are listed with request, files, tokens and judged time"
+
+# --- the fit without an escape, and the too-big, are not escapes ---
+for id in rec-2 rec-3 rec-5; do
+  if printf '%s\n' "$report" | grep -q "^$id$"; then
+    fail "$id must not appear as an escape"
+  fi
+done
+ok "a fit verdict with no escape, and the too-big verdict, are not escapes"
+
+# --- the counts. The header's first word is `escapes` too, so the count line is
+#     the one whose second field is a number. ---
+count_fit=$(printf '%s\n' "$report" | awk '$1 == "fit" && $2 == "verdicts" { print $3 }' | head -1)
+count_esc=$(printf '%s\n' "$report" | awk '$1 == "escapes" && $2 ~ /^[0-9]+$/ { print $2 }' | head -1)
+count_rate=$(printf '%s\n' "$report" | awk '$1 == "escape" && $2 == "rate" { print $3 }' | head -1)
+[ "$count_fit" = "4" ] || fail "fit-verdict count is '$count_fit', expected 4"
+[ "$count_esc" = "2" ] || fail "escape count is '$count_esc', expected 2"
+[ "$count_rate" = "50%" ] || fail "escape rate is '$count_rate', expected 50%"
+ok "counts match: 4 fit verdicts, 2 escapes, 50% rate"
+
+# --- a repository with no escapes ---
+empty_report=$("$MINIMIZER" escapes "$EMPTY") || fail "escapes exited non-zero on the empty repo"
+[ "$empty_report" = "no escapes found for $EMPTY" ] \
+  || fail "the empty repo should print the no-escapes line, got: $empty_report"
+ok "a repository with no escapes prints the no-escapes line and exits 0"
+
+# --- the error path ---
+if "$MINIMIZER" escapes >/dev/null 2>&1; then
+  fail "escapes with no repository should exit 1"
+fi
+ok "escapes with no repository exits 1"
+
+printf '%s: ok\n' "$PROG"

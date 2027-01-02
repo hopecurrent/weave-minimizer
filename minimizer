@@ -5,11 +5,12 @@
 # ledger     — every verdict memory in loom, summarised as a cost report
 # escapes    — the fit verdicts whose record later broke CI
 # propose    — read one escape and the current rules, ask the model for one rule change
-# `apply` comes later (see LANES.md).
+# apply      — write an accepted proposal's rule to loom and the repo, run the weave's tests
 #
 #     minimizer ledger
 #     minimizer escapes <repo>
 #     minimizer propose <escape-key>
+#     minimizer apply [--accept] <proposal-id>
 #
 # Configuration comes from the environment (a .env beside this script is
 # sourced first, if present):
@@ -20,6 +21,9 @@
 #   MODEL_KEY               the model key
 #   MODEL                   the model id
 #   WEAVE_REPO              the repository the minimizer operates on
+#   WEAVE_DIR               the weave's checkout on disk; its own rules file lives in it
+#   WEAVE_RULES_FILE        the local rules file under WEAVE_DIR (default guidelines/rules.md)
+#   WEAVE_TEST              the weave's test command (default `stol test cases/*.json`)
 #
 # Requires: bash, curl, jq.
 set -eu
@@ -42,7 +46,11 @@ fi
 # agent, so the reads below use the wildcard agent rather than this one.
 ORG=hopecurrent
 NAMESPACE=engineering
+# Reads use the wildcard agent: the verdict, escape and proposal memories were
+# written under another agent. Writes name their own agent, so what the
+# minimizer stored can be told apart from what a weave stored.
 AGENT='*'
+WRITE_AGENT=minimizer
 
 # One request's timeout, in seconds. Loom answers fast; the model call needs
 # longer, because a proposal is one generation rather than one lookup.
@@ -59,17 +67,21 @@ usage() {
 usage: minimizer <subcommand> [args...]
 
 subcommands:
-  ledger                 read every verdict memory from loom, print the cost report
-  escapes <repo>         the fit verdicts whose record later broke CI
-  propose <escape-key>   read one escape and the current rules, ask the model for one rule change
+  ledger                       read every verdict memory from loom, print the cost report
+  escapes <repo>               the fit verdicts whose record later broke CI
+  propose <escape-key>         read one escape and the current rules, ask the model for one rule change
+  apply [--accept] <proposal-id>  write an accepted proposal's rule to loom and the repo, run the tests
 
 environment:
-  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger and escapes)
-  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger and escapes)
+  CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger, escapes, propose and apply)
+  CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger, escapes, propose and apply)
   MODEL_URL               the model base URL (required by propose)
   MODEL_KEY               the model key (required by propose)
   MODEL                   the model id (required by propose)
-  WEAVE_REPO              the repository the minimizer operates on (required by propose)
+  WEAVE_REPO              the repository the minimizer operates on (required by propose and apply)
+  WEAVE_DIR               the weave's checkout on disk (apply; default beside this script, named for WEAVE_REPO)
+  WEAVE_RULES_FILE        the local rules file under WEAVE_DIR (apply; default guidelines/rules.md)
+  WEAVE_TEST              the weave's test command (apply; default `stol test cases/*.json`)
 
 A .env beside this script is sourced if present.
 EOF
@@ -286,6 +298,38 @@ cmd_escapes() {
     }'
 }
 
+# rules_documents <tag> [query] — read every knowledge document tagged <tag>,
+# whole. Sets RULES_URIS (one source_uri a line, sorted) and RULES_TEXT (the
+# documents, each under a `--- uri ---` heading). knowledge.search returns
+# passages, and both propose and apply need the rules as they stand, not a
+# sample of them, so each hit is read again with knowledge.get. The query only
+# ranks the search; the tag is what selects.
+rules_documents() {
+  tag=$1
+  query=${2:-rules}
+
+  search_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg q "$query" --arg tag "$tag" \
+    '{org: $org, namespace: $ns, query: $q, tags: [$tag], top_k: 20}')
+  loom_call "knowledge.search" "$search_body" || return 1
+
+  RULES_URIS=$(printf '%s' "$LOOM_RESP" | jq -r '.results[]?.source_uri // empty' | sort -u)
+
+  RULES_TEXT=""
+  for uri in $RULES_URIS; do
+    doc_body=$(jq -nc \
+      --arg org "$ORG" --arg ns "$NAMESPACE" --arg u "$uri" \
+      '{org: $org, namespace: $ns, source_uri: $u}')
+    loom_call "knowledge.get" "$doc_body" || return 1
+    doc=$(printf '%s' "$LOOM_RESP" | jq -r 'select(.found == true) | .content // empty')
+    [ -n "$doc" ] || continue
+    RULES_TEXT="$RULES_TEXT
+--- $uri ---
+$doc"
+  done
+  return 0
+}
+
 # escape_brief <escape-key> <escape-json> — the escape details as a person
 # reads them, plus the raw value so nothing is lost. The fields the gate and the
 # escapes subcommand write are request, files, verdict and what the gate said; a
@@ -329,30 +373,13 @@ cmd_propose() {
   [ "$found" = "true" ] || die "no escape memory at $escape_key"
   escape_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
 
-  # 2. The current rules: every document tagged `rules:<repo>`. Search the tag
-  #    to find them, then read each whole — search returns passages, and the
-  #    model needs the rules as they stand, not a sample of them.
+  # 2. The current rules: every document tagged `rules:<repo>`. The same
+  #    read the ledger and apply use, so the three cannot drift.
   req_text=$(printf '%s' "$escape_json" | jq -r '.request // .change // .sentence // empty')
   [ -n "$req_text" ] || req_text="rules"
-  search_body=$(jq -nc \
-    --arg org "$ORG" --arg ns "$NAMESPACE" --arg q "$req_text" --arg tag "$rules_tag" \
-    '{org: $org, namespace: $ns, query: $q, tags: [$tag], top_k: 20}')
-  loom_call "knowledge.search" "$search_body" || exit 1
+  rules_documents "$rules_tag" "$req_text" || exit 1
 
-  uris=$(printf '%s' "$LOOM_RESP" | jq -r '.results[]?.source_uri // empty' | sort -u)
-
-  rules_text=""
-  for uri in $uris; do
-    doc_body=$(jq -nc \
-      --arg org "$ORG" --arg ns "$NAMESPACE" --arg u "$uri" \
-      '{org: $org, namespace: $ns, source_uri: $u}')
-    loom_call "knowledge.get" "$doc_body" || exit 1
-    doc=$(printf '%s' "$LOOM_RESP" | jq -r 'select(.found == true) | .content // empty')
-    [ -n "$doc" ] || continue
-    rules_text="$rules_text
---- $uri ---
-$doc"
-  done
+  rules_text=$RULES_TEXT
   [ -n "$rules_text" ] || rules_text="
 (no rules found for tag $rules_tag)"
 
@@ -405,7 +432,151 @@ CURRENT RULES ($rules_tag)$rules_text"
   printf 'action  %s\n' "$action"
   printf 'rule    %s\n' "$rule"
   printf 'reason  %s\n' "$reason"
+
+  # 6. Write the proposal to loom so `apply` can read it back. The key carries a
+  #    fresh id for this proposal; the value is the proposal plus the escape it
+  #    answers, so an owner can trace it and apply can name it.
+  proposal_id="$(date +%s)-$$"
+  proposal_key="proposal/$repo/$proposal_id"
+  proposal_val=$(printf '%s' "$proposal" | jq -c --arg e "$escape_key" '. + {escape: $e}')
+  set_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$WRITE_AGENT" \
+    --arg k "$proposal_key" --argjson v "$proposal_val" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_key: $k, value: $v}')
+  loom_call "memory.set" "$set_body" || die "could not write the proposal to loom"
+  printf '%s' "$LOOM_RESP" | jq -e '.status == "active"' >/dev/null 2>&1 \
+    || die "loom did not store the proposal: $LOOM_RESP"
+
+  printf '\nproposal memory  %s\n' "$proposal_key"
   printf '\nraw\n%s\n' "$proposal"
+}
+
+# apply [--accept] <proposal-id> — write an accepted proposal's rule to loom and
+# to the weave's own rules file, then run the weave's tests. The person's move
+# is the accept: without --accept the prompt is read and only "yes" goes on.
+# Exit 0 even when the tests fail, because the rule is committed by then and the
+# owner can revert it; the failure is a warning, not a rollback.
+cmd_apply() {
+  accept=0
+  proposal_arg=""
+  for arg in "$@"; do
+    case "$arg" in
+      --accept) accept=1 ;;
+      -*) die "no such flag: $arg" ;;
+      *) proposal_arg=$arg ;;
+    esac
+  done
+  [ -n "$proposal_arg" ] || die "usage: minimizer apply [--accept] <proposal-id>"
+  require_tools
+  require_loom_env
+  [ -n "${WEAVE_REPO:-}" ] || die "WEAVE_REPO is not set (the proposal key is built from it)"
+
+  repo=$WEAVE_REPO
+  proposal_key="proposal/$repo/$proposal_arg"
+  rules_tag="rules:$repo"
+
+  # The weave's checkout, its own rules file, and its test command. WEAVE_DIR
+  # defaults beside the minimizer, under the repository's own name.
+  WEAVE_DIR="${WEAVE_DIR:-$HERE/../$(basename "$repo")}"
+  rules_file="${WEAVE_RULES_FILE:-guidelines/rules.md}"
+  test_cmd="${WEAVE_TEST:-stol test cases/*.json}"
+
+  # 1. The proposal memory, whole. propose writes it under its own agent, so
+  #    read it with the wildcard agent.
+  get_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg k "$proposal_key" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_key: $k}')
+  loom_call "memory.get" "$get_body" || exit 1
+
+  found=$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')
+  [ "$found" = "true" ] || die "no proposal memory at $proposal_key"
+  proposal_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
+
+  action=$(printf '%s' "$proposal_json" | jq -r '.action // .data.action // "?"')
+  rule=$(printf '%s' "$proposal_json" | jq -r '.rule // .data.rule // empty')
+  reason=$(printf '%s' "$proposal_json" | jq -r '.reason // .data.reason // empty')
+  [ -n "$rule" ] || die "the proposal at $proposal_key carries no rule text"
+
+  # 2. The proposal, as a person reads it, before anything is written.
+  printf 'proposal %s\n\n' "$proposal_key"
+  printf 'action  %s\n' "$action"
+  printf 'rule    %s\n' "$rule"
+  printf 'reason  %s\n\n' "$reason"
+
+  # 3. The owner's word. --accept takes it as given; otherwise read one line and
+  #    go on only for "yes".
+  if [ "$accept" -ne 1 ]; then
+    printf 'apply this rule? type yes to confirm: '
+    answer=""
+    IFS= read -r answer || true
+    if [ "$answer" != "yes" ]; then
+      printf 'not applied: no confirmation (pass --accept to skip the prompt)\n'
+      exit 1
+    fi
+  fi
+
+  # 4a. The current rules, whole, so the new one joins them rather than
+  #     replacing them.
+  rules_documents "$rules_tag" "$rule" || exit 1
+
+  first_uri=$(printf '%s\n' "$RULES_URIS" | head -1)
+  if [ -n "$first_uri" ]; then
+    doc_body=$(jq -nc \
+      --arg org "$ORG" --arg ns "$NAMESPACE" --arg u "$first_uri" \
+      '{org: $org, namespace: $ns, source_uri: $u}')
+    loom_call "knowledge.get" "$doc_body" || exit 1
+    old_content=$(printf '%s' "$LOOM_RESP" | jq -r 'select(.found == true) | .content // empty')
+    new_content="$old_content
+$rule"
+  else
+    first_uri="rules/$repo/rules.md"
+    new_content="# rules for $repo
+# One rule a line.
+
+$rule"
+  fi
+
+  # 4b. Write the updated rules back to loom under the same tag.
+  add_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg u "$first_uri" --arg c "$new_content" \
+    --arg title "rules for $repo" --arg tag "$rules_tag" --arg agent "$WRITE_AGENT" \
+    '{org: $org, namespace: $ns, source_uri: $u, content: $c, title: $title,
+      tags: [$tag], agent: $agent}')
+  loom_call "knowledge.add" "$add_body" || die "could not write the rules back to loom"
+  printf '%s' "$LOOM_RESP" | jq -e '.found == true or .doc_id != null or .source_uri != null' >/dev/null 2>&1 \
+    || die "loom did not store the rules document: $LOOM_RESP"
+  printf 'wrote the rule to loom at %s (tag %s)\n' "$first_uri" "$rules_tag"
+
+  # 4c. Append the rule to the weave's own rules file, so it lives in the repo
+  #     too, not only in loom.
+  if [ -d "$WEAVE_DIR" ]; then
+    mkdir -p "$WEAVE_DIR/$(dirname "$rules_file")"
+    if [ -s "$WEAVE_DIR/$rules_file" ]; then
+      printf '\n%s\n' "$rule" >>"$WEAVE_DIR/$rules_file"
+    else
+      printf '# rules for %s\n# One rule a line.\n\n%s\n' "$repo" "$rule" >"$WEAVE_DIR/$rules_file"
+    fi
+    printf 'wrote the rule to %s\n' "$WEAVE_DIR/$rules_file"
+  else
+    printf 'no weave checkout at %s; the rule was written to loom only\n' "$WEAVE_DIR" >&2
+  fi
+
+  # 4d. Run the weave's tests, in the weave's checkout. The rule is committed by
+  #     now, so a failure warns rather than fails: the owner can revert.
+  printf '\nrunning the weave tests: %s (in %s)\n\n' "$test_cmd" "$WEAVE_DIR"
+  test_status=0
+  if [ -d "$WEAVE_DIR" ]; then
+    ( cd "$WEAVE_DIR" && eval "$test_cmd" ) || test_status=$?
+  else
+    test_status=127
+  fi
+
+  if [ "$test_status" -eq 0 ]; then
+    printf '\ntests passed\n'
+    exit 0
+  fi
+  printf '\nwarning: the tests failed (exit %s). the rule is committed; if it caused the regression, revert it.\n' "$test_status"
+  exit 0
 }
 
 op=${1:-}
@@ -415,6 +586,7 @@ case "$op" in
   ledger) cmd_ledger "$@" ;;
   escapes) cmd_escapes "$@" ;;
   propose) cmd_propose "$@" ;;
+  apply) cmd_apply "$@" ;;
   -h | --help | help)
     usage
     exit 0

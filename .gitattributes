@@ -3,3 +3,4 @@
 minimizer text eol=lf
 test/ledger-test text eol=lf
 test/propose-test text eol=lf
+test/apply-test text eol=lf

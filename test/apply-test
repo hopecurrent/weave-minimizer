@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # apply-test — prove `minimizer apply` reads a proposal, writes the rule to loom
-# and to the weave's own rules file, runs the weave's tests, and reports them.
+# and to the weave's own rules file, runs the weave's tests, reports them, and
+# replays the escape through the gate to confirm the improvement.
 #
-# It writes one proposal memory and one rules document to loom, lays out a small
-# fake weave checkout with a guidelines/rules.md and a mock test command, runs
-# `minimizer apply --accept`, and checks that the rule landed in both places and
-# that the test ran. The namespace is shared, so it works against a test repo tag
-# of its own and deletes everything it wrote.
+# It writes one proposal, one escape and one rules document to loom, lays out a
+# small fake weave checkout with a guidelines/rules.md and a mock test command,
+# runs `minimizer apply --accept`, and checks that the rule landed in both places
+# and that the test ran. The gate is a mock `stol` on PATH that answers a fixed
+# verdict, so no real model is reached; the replay is proved its own way in
+# `test/apply-replay-test`. The namespace is shared, so it works against a test
+# repo tag of its own and deletes everything it wrote.
 #
 # It needs a loom to talk to:
 #
@@ -39,8 +42,13 @@ TEST_REPO=hopecurrent/apply-test-repo
 STAMP=$(date +%s)-$$
 PROPOSAL_ID="test-proposal-$STAMP"
 PROPOSAL_KEY="proposal/$TEST_REPO/$PROPOSAL_ID"
+ESCAPE_KEY="escape/$TEST_REPO/seed-$STAMP"
 RULES_TAG="rules:$TEST_REPO"
 RULES_URI="apply-test/rules-$STAMP.md"
+
+# The request the escape carries: the replay reads it back and posts it to the
+# gate, so it must be present.
+REQ_TEXT='Add a status field to the Report struct AND fix the size_of function'
 
 # The rule the proposal asks to apply, and the rules document it joins.
 NEW_RULE='A change request that both renames an option and adds a flag is too big: one purpose is one lane.'
@@ -50,6 +58,8 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/apply-test.XXXXXX")
 # A native tool (jq) cannot read an MSYS path, so hand it the mixed form; bash
 # keeps using the MSYS form. Both name the same file.
 WEAVE_DIR="$TMP/weave"
+# The gate's host file, beside the weave's own rules file.
+GATE_HOST="$WEAVE_DIR/is-it-too-big.json"
 trap 'cleanup' EXIT
 
 loom() { # loom <op> <json-body> — POST, print the answer.
@@ -61,6 +71,8 @@ loom() { # loom <op> <json-body> — POST, print the answer.
 
 cleanup() {
   loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$PROPOSAL_KEY" \
+    '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" \
     '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
   loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
     '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
@@ -94,6 +106,18 @@ printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
   || fail "could not write the proposal memory: $resp"
 ok "wrote proposal memory $PROPOSAL_KEY"
 
+# --- write the escape the proposal answers ---
+# The value carries the request the gate once passed; the replay reads it back.
+escape_val=$(jq -nc --arg r "$REQ_TEXT" --arg run "$STAMP" \
+  '{repo: "hopecurrent/apply-test-repo", record_id: "seed",
+    request: $r, files: ["src/report.rs"], source: "ci", run: $run}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" --argjson v "$escape_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the escape memory: $resp"
+ok "wrote escape memory $ESCAPE_KEY"
+
 # --- lay out the weave's checkout and its own rules file ---
 mkdir -p "$WEAVE_DIR/guidelines"
 printf '# rules for %s\n# One rule a line.\n\n%s\n' "$TEST_REPO" "$OLD_RULE" >"$WEAVE_DIR/guidelines/rules.md"
@@ -111,6 +135,74 @@ SH
 chmod +x "$TMP/test.sh"
 ok "laid out the weave checkout and the mock test command"
 
+# --- the gate's host file, and the mock stol that answers a fixed verdict ---
+# The host file only has to exist; the mock stol ignores its contents. The mock
+# answers too-big, so the replay confirms the improvement and apply exits 0.
+printf '{"weave": "mock.stol.json", "port": 3000}\n' >"$WEAVE_DIR/is-it-too-big.json"
+
+TMP_WIN=$(cygpath -m "$TMP" 2>/dev/null || printf '%s' "$TMP")
+cat >"$TMP/mock-stol.py" <<'PY'
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+verdict = os.environ.get("MOCK_VERDICT", "too-big")
+
+port = 3000
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--port", "-p") and i + 1 < len(args):
+        port = int(args[i + 1])
+        i += 1
+    elif a.startswith("--port="):
+        port = int(a.split("=", 1)[1])
+    i += 1
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"weave": "mock", "state": "ok"})
+        elif self.path.startswith("/records/"):
+            self._send(200, {"state": verdict, "record": {}, "log": []})
+        else:
+            self._send(404, {})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        self.rfile.read(n)
+        if self.path == "/records":
+            self._send(201, {"id": "1"})
+        else:
+            self._send(404, {})
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+
+# The mock `stol` the minimizer calls during the replay, beside its own copy.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/stol" <<EOF
+#!/bin/sh
+exec python3 "$TMP_WIN/mock-stol.py" "\$@"
+EOF
+chmod +x "$TMP/bin/stol"
+ok "laid out the gate host file and put the mock stol on PATH"
+
 # --- run the real script from a copy with no .env beside it, so a developer's
 #     own .env cannot shadow the environment this test sets ---
 mkdir -p "$TMP/bin"
@@ -119,11 +211,16 @@ chmod +x "$TMP/bin/minimizer"
 MINIMIZER="$TMP/bin/minimizer"
 
 run_apply() { # run_apply <extra...> — the CLI with the loom + weave env set.
-  CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+  gate_host="$WEAVE_DIR/is-it-too-big.json"
+  PATH="$TMP/bin:$PATH" \
+    CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
     CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+    MODEL_URL="http://127.0.0.1:9" MODEL_KEY="test-key" MODEL="test-model" \
     WEAVE_REPO="$TEST_REPO" \
     WEAVE_DIR="$WEAVE_DIR" \
+    WEAVE_HOST_FILE="$gate_host" \
     WEAVE_TEST="$TMP/test.sh" \
+    MOCK_VERDICT="${MOCK_VERDICT:-too-big}" \
     "$MINIMIZER" apply "$@"
 }
 
@@ -178,10 +275,17 @@ ok "the loom rules document carries the new rule"
 printf '%s\n' "$out" | grep -q "tests passed" || fail "apply did not report tests passing"
 ok "the weave's test command ran and passed"
 
+# The replay ran, and confirmed the improvement (the mock gate says too-big).
+printf '%s\n' "$out" | grep -qF "improvement confirmed: the gate now refuses what it used to pass." \
+  || fail "apply did not confirm the improvement; output was:\n$out"
+ok "the replay confirmed the improvement"
+
 # --- a failing test: apply still exits 0 and warns, because the rule is committed ---
 set +e
-out=$(CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
-  WEAVE_REPO="$TEST_REPO" WEAVE_DIR="$WEAVE_DIR" WEAVE_TEST=false \
+out=$(PATH="$TMP/bin:$PATH" CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+  MODEL_URL="http://127.0.0.1:9" MODEL_KEY="test-key" MODEL="test-model" \
+  WEAVE_REPO="$TEST_REPO" WEAVE_DIR="$WEAVE_DIR" WEAVE_HOST_FILE="$GATE_HOST" \
+  WEAVE_TEST=false MOCK_VERDICT=too-big \
   "$MINIMIZER" apply --accept "$PROPOSAL_ID" 2>&1)
 status=$?
 set -e

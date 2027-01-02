@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# apply-replay-test — prove `minimizer apply` replays the escape through the gate
+# after it writes the rule, and reads the verdict to confirm or deny the
+# improvement.
+#
+# It writes one verdict, one escape and one proposal memory to loom, lays out a
+# small weave checkout with a host file and a rules file, and runs
+# `minimizer apply --accept`. The gate is a mock `stol` on PATH that answers a
+# FIXED verdict, so the test can drive the outcome: too-big and reshape-needed
+# confirm the improvement, fit denies it, and a stuck state times the replay out.
+#
+# The namespace is shared, so it works against a test repo tag of its own and
+# deletes everything it wrote.
+#
+# It needs a loom to talk to:
+#
+#     CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#     CLICKHOUSE_LOOM_TOKEN   a token with writer and viewer over engineering
+#
+# It needs no real model and no real gate: the mock stol ignores MODEL_URL.
+#
+# Requires: bash, curl, jq, python3.
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+PROG=$(basename "$0")
+
+fail() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+ok() { printf 'ok  %s\n' "$1"; }
+
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || fail "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || fail "CLICKHOUSE_LOOM_TOKEN is not set"
+command -v curl >/dev/null 2>&1 || fail "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || fail "jq is not on PATH"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not on PATH"
+
+ORG=hopecurrent
+NS=engineering
+AGENT=apply-replay-test
+TEST_REPO=hopecurrent/apply-replay-test-repo
+
+STAMP=$(date +%s)-$$
+RECORD="test-record-$STAMP"
+VERDICT_KEY="verdict/$TEST_REPO/$RECORD"
+ESCAPE_KEY="escape/$TEST_REPO/$RECORD"
+PROPOSAL_ID="test-proposal-$STAMP"
+PROPOSAL_KEY="proposal/$TEST_REPO/$PROPOSAL_ID"
+NOESC_ID="test-noescape-$STAMP"
+NOESC_KEY="proposal/$TEST_REPO/$NOESC_ID"
+RULES_TAG="rules:$TEST_REPO"
+RULES_URI="apply-replay-test/rules-$STAMP.md"
+
+# The request the gate once passed, and the rule the proposal asks to apply.
+REQ_TEXT='Add a status field to the Report struct AND fix the size_of function'
+NEW_RULE='A change request that both renames an option and adds a flag is too big: one purpose is one lane.'
+OLD_RULE='A change request that touches two parts is too big: one purpose is one lane.'
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/apply-replay-test.XXXXXX")
+TMP_WIN=$(cygpath -m "$TMP" 2>/dev/null || printf '%s' "$TMP")
+WEAVE_DIR="$TMP/weave"
+trap 'cleanup' EXIT
+
+loom() { # loom <op> <json-body> — POST, print the answer.
+  curl -sS -m 20 -X POST "${CLICKHOUSE_LOOM_URL%/}/v1/$1" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$2"
+}
+
+cleanup() {
+  for k in "$PROPOSAL_KEY" "$NOESC_KEY" "$ESCAPE_KEY" "$VERDICT_KEY"; do
+    loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$k" \
+      '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  done
+  loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
+    '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+
+# --- write the verdict the escape escaped ---
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$VERDICT_KEY" \
+  --arg v "{\"verdict\":\"fit\",\"request\":\"$REQ_TEXT\",\"run\":\"$STAMP\"}" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-replay-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the verdict memory: $resp"
+ok "wrote verdict memory $VERDICT_KEY"
+
+# --- write the escape the proposal answers ---
+# The value carries the request and the files, which the replay reads back.
+escape_val=$(jq -nc --arg r "$REQ_TEXT" --arg run "$STAMP" \
+  '{repo: "hopecurrent/apply-replay-test-repo", record_id: "the-record",
+    request: $r, files: ["src/report.rs"], source: "ci", run: $run}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" --argjson v "$escape_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-replay-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the escape memory: $resp"
+ok "wrote escape memory $ESCAPE_KEY"
+
+# --- write the proposal apply is asked to apply ---
+# propose writes exactly this shape: the model's {action, rule, reason} plus the
+# escape it answers. The test writes it by hand.
+proposal_val=$(jq -nc --arg rule "$NEW_RULE" --arg esc "$ESCAPE_KEY" \
+  '{action: "add", rule: $rule,
+    reason: "The escape asked for two purposes at once, and the gate said fit.",
+    escape: $esc}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$PROPOSAL_KEY" --argjson v "$proposal_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-replay-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the proposal memory: $resp"
+ok "wrote proposal memory $PROPOSAL_KEY"
+
+# A second proposal that carries no escape key, for the error path. The value
+# carries a fresh run id so loom never collides it with an earlier test's.
+noesc_val=$(jq -nc --arg rule "$NEW_RULE" --arg run "$STAMP" \
+  '{action: "add", rule: $rule, reason: "no escape to replay", run: $run}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$NOESC_KEY" --argjson v "$noesc_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-replay-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the escape-less proposal memory: $resp"
+ok "wrote escape-less proposal memory $NOESC_KEY"
+
+# --- write the rules document the rule is added to ---
+rules_content="# apply-replay-test rules
+# One rule a line.
+$OLD_RULE"
+resp=$(loom knowledge.add "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" --arg c "$rules_content" --arg tag "$RULES_TAG" \
+  '{org: $o, namespace: $n, source_uri: $u, content: $c, title: "apply-replay-test rules",
+    tags: [$tag], agent: "apply-replay-test"}')")
+printf '%s' "$resp" | jq -e '.found == true or .doc_id != null or .source_uri != null' >/dev/null 2>&1 \
+  || fail "could not write the rules document: $resp"
+ok "wrote rules document tagged $RULES_TAG"
+
+# --- lay out the weave's checkout: its rules file and its host file ---
+mkdir -p "$WEAVE_DIR/guidelines"
+printf '# rules for %s\n# One rule a line.\n\n%s\n' "$TEST_REPO" "$OLD_RULE" >"$WEAVE_DIR/guidelines/rules.md"
+# The host file only has to exist; the mock stol ignores its contents.
+printf '{"weave": "mock.stol.json", "port": 3000}\n' >"$WEAVE_DIR/is-it-too-big.json"
+ok "laid out the weave checkout with a rules file and a host file"
+
+# --- the mock stol: a gate that answers a FIXED verdict ---
+# It answers /health, echoes {"id":"1"} for a posted record, and returns the
+# state MOCK_VERDICT names for a record read. It records the posted request so
+# the test can prove the escape's request reached the gate.
+cat >"$TMP/mock-stol.py" <<'PY'
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+verdict = os.environ.get("MOCK_VERDICT", "fit")
+seen_file = os.environ.get("MOCK_SEEN_FILE", "")
+
+port = 3000
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--port", "-p") and i + 1 < len(args):
+        port = int(args[i + 1])
+        i += 1
+    elif a.startswith("--port="):
+        port = int(a.split("=", 1)[1])
+    i += 1
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"weave": "mock", "state": "ok"})
+        elif self.path.startswith("/records/"):
+            self._send(200, {"state": verdict, "record": {}, "log": []})
+        else:
+            self._send(404, {})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n)
+        if seen_file:
+            try:
+                with open(seen_file, "wb") as fh:
+                    fh.write(raw)
+            except OSError:
+                pass
+        if self.path == "/records":
+            self._send(201, {"id": "1"})
+        else:
+            self._send(404, {})
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+
+# The mock `stol` the minimizer calls: a wrapper that runs the mock server.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/stol" <<EOF
+#!/bin/sh
+exec python3 "$TMP_WIN/mock-stol.py" "\$@"
+EOF
+chmod +x "$TMP/bin/stol"
+ok "put the mock stol on PATH"
+
+# Run the real script from a copy, so a developer's own .env beside it cannot
+# shadow the environment this test sets.
+mkdir -p "$TMP/bin2"
+cp "$HERE/minimizer" "$TMP/bin2/minimizer"
+chmod +x "$TMP/bin2/minimizer"
+MINIMIZER="$TMP/bin2/minimizer"
+
+# run_apply <extra...> — the CLI with the mock gate prepended to PATH.
+run_apply() {
+  gate_host="$WEAVE_DIR/is-it-too-big.json"
+  PATH="$TMP/bin:$PATH" \
+    CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+    CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+    MODEL_URL="http://127.0.0.1:9" MODEL_KEY="test-key" MODEL="test-model" \
+    WEAVE_REPO="$TEST_REPO" \
+    WEAVE_DIR="$WEAVE_DIR" \
+    WEAVE_HOST_FILE="$gate_host" \
+    WEAVE_TEST="true" \
+    MOCK_VERDICT="${MOCK_VERDICT:-fit}" \
+    MOCK_SEEN_FILE="$TMP_WIN/seen.json" \
+    "$MINIMIZER" apply "$@"
+}
+
+CONFIRMED='improvement confirmed: the gate now refuses what it used to pass.'
+DENIED='improvement NOT confirmed: the gate still passes this request. The rule change did not catch the escape.'
+
+# --- the improvement is confirmed when the gate refuses ---
+for want in too-big reshape-needed; do
+  rm -f "$TMP/seen.json"
+  set +e
+  out=$(MOCK_VERDICT="$want" run_apply --accept "$PROPOSAL_ID" 2>&1)
+  status=$?
+  set -e
+  printf '%s\n' "$out"
+  [ "$status" -eq 0 ] || fail "apply should exit 0 when the gate says $want, got $status"
+  printf '%s\n' "$out" | grep -qF "$CONFIRMED" \
+    || fail "the confirmation line is missing for $want; output was:\n$out"
+  ok "the gate says $want, and the improvement is confirmed"
+done
+
+# The escape's request is the record the gate judged.
+[ -f "$TMP/seen.json" ] || fail "the mock gate saw no posted record"
+printf '%s' "$(cat "$TMP/seen.json")" | jq -e --arg r "$REQ_TEXT" '.request == $r' >/dev/null 2>&1 \
+  || fail "the record the gate judged is not the escape's request: $(cat "$TMP/seen.json")"
+ok "the escape's request reached the gate"
+
+# --- the improvement is DENIED when the gate still passes the request ---
+set +e
+out=$(MOCK_VERDICT=fit run_apply --accept "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+[ "$status" -ne 0 ] || fail "apply should exit 1 when the gate still says fit"
+printf '%s\n' "$out" | grep -qF "$DENIED" \
+  || fail "the denial line is missing; output was:\n$out"
+ok "the gate still says fit, and the improvement is NOT confirmed (exit 1)"
+
+# --- a gate that never rests times the replay out, exit 1 ---
+set +e
+out=$(MOCK_VERDICT=running REPLAY_STEPS=2 REPLAY_STEP_SECONDS=1 run_apply --accept "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+[ "$status" -ne 0 ] || fail "apply should exit 1 when the gate times out"
+printf '%s\n' "$out" | grep -q "the gate timed out or ended at an unexpected state" \
+  || fail "the timeout was not reported; output was:\n$out"
+ok "a gate that never rests times out and exits 1"
+
+# --- a proposal with no escape key cannot be replayed, exit 1 ---
+set +e
+out=$(MOCK_VERDICT=too-big run_apply --accept "$NOESC_ID" 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+[ "$status" -ne 0 ] || fail "apply should exit 1 when the proposal carries no escape"
+printf '%s\n' "$out" | grep -q "carries no escape key" \
+  || fail "the missing-escape error was not reported; output was:\n$out"
+ok "a proposal with no escape key exits 1"
+
+printf '%s: ok\n' "$PROG"

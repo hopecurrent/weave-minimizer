@@ -13,7 +13,7 @@ minimizer ledger → reads all verdicts, prints cost
 minimizer escapes → finds fit verdicts where CI later failed
 minimizer propose → reads escape + rules, calls one model, proposes a rule change
 owner reviews → accepts or rejects
-minimizer apply → writes accepted rule to loom, runs regression
+minimizer apply → writes accepted rule to loom, runs regression, replays the escape
 ```
 
 ## How rules live
@@ -38,7 +38,7 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 | `minimizer ledger` | queries loom verdict memories, prints tokens spent, tokens saved, avg cost |
 | `minimizer escapes <weave>` | finds fit verdicts where CI later failed, returns escape keys |
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
-| `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, prints the result |
+| `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, replays the escape through the gate to confirm the improvement |
 
 All four subcommands are built.
 
@@ -156,6 +156,9 @@ wrote the rule to D:/hopecurrent/weave-is-it-too-big/guidelines/rules.md
 running the weave tests: stol test cases/*.json (in D:/hopecurrent/weave-is-it-too-big)
 
 tests passed
+
+replaying the escape through the gate: escape/hopecurrent/weave-is-it-too-big/test-escape-1234
+improvement confirmed: the gate now refuses what it used to pass.
 ```
 
 How it reads:
@@ -163,7 +166,8 @@ How it reads:
 - **The proposal.** It reads the memory whose key is
   `proposal/<repo>/<proposal-id>`, where `<repo>` is `WEAVE_REPO`. `memory.get`
   runs under the wildcard agent, because `propose` writes it under its own. The
-  rule it applies is the value's `rule`.
+  rule it applies is the value's `rule`; the escape it replays is the value's
+  `escape`.
 - **The current rules.** It searches the documents tagged `rules:<repo>` and
   reads each whole, the same read `propose` makes, so the new rule joins the
   rules already there rather than replacing them.
@@ -174,13 +178,50 @@ How it reads:
   `guidelines/rules.md`) under `WEAVE_DIR`, so the rule lives in the repo too,
   not only in loom.
 - **The tests.** It runs `WEAVE_TEST` (default `stol test cases/*.json`) in
-  `WEAVE_DIR` and prints what it returns. A failure warns and still exits `0`:
+  `WEAVE_DIR` and prints what it returns. A failure warns and still goes on:
   the rule is committed by then, and reverting it is the owner's move.
+- **The replay.** It reads the escape the proposal answers, takes the request
+  from it, and runs that request through the gate again, now that the new rule
+  is in place. The gate is a weave hosted by stol: the minimizer starts
+  `stol --host "$WEAVE_HOST_FILE"` on a free port with a data file of its own,
+  posts the request as a record, polls `GET /records/<id>` until the record
+  leaves its running states and rests, and reads the verdict. A verdict of
+  `too-big` or `reshape-needed` means the gate now refuses what it used to pass,
+  and the improvement is confirmed; a verdict of `fit` means it still passes the
+  request, and the improvement is NOT confirmed.
 
-Exit codes: `0` on success, and `0` even when the weave's tests fail, because the
-rule is committed and the failure is a warning. `1` when a required variable is
-missing, the proposal memory does not exist, loom is unreachable, or the owner
-does not confirm.
+Exit codes: `0` on success, and `0` when the weave's tests fail, because the
+rule is committed and the failure is a warning, and the replay is what decides
+the outcome. `1` when a required variable is missing, the proposal or escape
+memory does not exist, loom is unreachable, the owner does not confirm, the
+gate still passes the request, or the gate cannot be run.
+
+### `minimizer apply` — the replay
+
+The replay is the point of the whole loop: the rule was proposed because the
+gate passed a request that later proved wrong, so applying the rule has to be
+checked against that same request. The escape key comes from the proposal
+memory, and the request from the escape's own value.
+
+```
+replaying the escape through the gate: escape/hopecurrent/weave-is-it-too-big/test-escape-1234
+improvement confirmed: the gate now refuses what it used to pass.
+```
+
+- When the gate now says `too-big` or `reshape-needed`, apply prints
+  `improvement confirmed` and exits `0`.
+- When the gate still says `fit`, apply prints
+  `improvement NOT confirmed: the gate still passes this request. The rule
+  change did not catch the escape.` and exits `1`.
+- When the gate cannot start, refuses the record, or never rests inside the poll
+  budget, apply prints the error and exits `1`.
+
+The gate makes real model calls, so the replay needs `MODEL_URL`, `MODEL_KEY`
+and `MODEL` in the environment. It needs `WEAVE_DIR` with the updated rules
+(both `WEAVE_RULES_FILE` and the rules document the gate loads) and a `stol`
+binary on `PATH`. `WEAVE_HOST_FILE` names the gate's threading, the file
+`stol --host` serves; by default the replay takes the one `*.json` beside the
+weave's document in `WEAVE_DIR`.
 
 ## `escape-writer`
 
@@ -223,8 +264,9 @@ cannot be reached, or answers non-2xx.
 
 - `CLICKHOUSE_LOOM_URL` / `CLICKHOUSE_LOOM_TOKEN` — the loom server. Required by
   `ledger`, `escapes`, `propose`, `apply`, and `scripts/escape-writer`.
-- `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`. Required by
-  `propose`; not used by the other three.
+- `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`, and the model
+  the gate reaches during `apply`'s replay. Required by `propose` and by
+  `apply`; not used by the other two.
 - `WEAVE_REPO` — the repository the minimizer operates on. Required by `propose`
   and `apply`, because the escape, rules and proposal keys are built from it.
 - `WEAVE_DIR` — the weave's checkout on disk, where its own rules file lives.
@@ -234,6 +276,9 @@ cannot be reached, or answers non-2xx.
   it defaults to `guidelines/rules.md`.
 - `WEAVE_TEST` — the weave's test command. Used by `apply`; it defaults to
   `stol test cases/*.json`, run in `WEAVE_DIR`.
+- `WEAVE_HOST_FILE` — the gate's threading, the JSON `stol --host` serves during
+  `apply`'s replay. Used by `apply`; it defaults to the one `*.json` beside the
+  weave's document in `WEAVE_DIR`.
 
 A `.env` beside the script is sourced first, if present. `.env` is gitignored;
 copy `.env.example` to start one.
@@ -271,13 +316,14 @@ key and the value, then writes the fit verdict for the same record and runs
 `minimizer escapes` to show the escape is found end to end. It works under a
 repository name of its own and deletes everything it wrote.
 
-`test/apply-test` writes one proposal memory and one rules document to loom,
-lays out a small weave checkout with a `guidelines/rules.md` and a mock test
-command, runs `minimizer apply --accept`, and checks that the rule landed in
-loom and in the file, that the test ran, that a failing test warns but still
-exits `0`, and that a decline or a missing proposal exits `1`. It works against
-a test repo tag of its own and deletes everything it wrote. Both tests need the same
-loom:
+`test/apply-test` writes one proposal, one escape and one rules document to
+loom, lays out a small weave checkout with a `guidelines/rules.md` and a mock
+test command, runs `minimizer apply --accept`, and checks that the rule landed
+in loom and in the file, that the test ran, that a failing test warns but still
+exits `0`, and that a decline or a missing proposal exits `1`. A mock `stol` on
+`PATH` answers a fixed verdict, so no real model is reached. It works against a
+test repo tag of its own and deletes everything it wrote. Both tests need the
+same loom:
 
 ```sh
 export CLICKHOUSE_LOOM_URL=http://localhost:7777
@@ -289,4 +335,22 @@ or
 ./test/apply-test
 ```
 
-Requires `bash`, `curl`, `jq` and, for `propose-test`, `python3`.
+`test/apply-replay-test` writes one verdict, one escape and one proposal to
+loom, lays out a small weave checkout with a rules file and a gate host file,
+and runs `minimizer apply --accept`. A mock `stol` on `PATH` answers a fixed
+verdict, so it drives the replay to each outcome: `too-big` and
+`reshape-needed` confirm the improvement and exit `0`, `fit` denies it and exits
+`1`, and a gate that never rests times the replay out and exits `1`. It also
+checks that the record the gate judged is the escape's request, and that a
+proposal with no escape key exits `1`. It works against a test repo tag of its
+own and deletes everything it wrote. It needs the same loom and `python3` for
+the mock gate:
+
+```sh
+export CLICKHOUSE_LOOM_URL=http://localhost:7777
+export CLICKHOUSE_LOOM_TOKEN=…
+./test/apply-replay-test
+```
+
+Requires `bash`, `curl`, `jq` and, for the mock model and the mock gate,
+`python3`.

@@ -5,7 +5,8 @@
 # ledger     — every verdict memory in loom, summarised as a cost report
 # escapes    — the fit verdicts whose record later broke CI
 # propose    — read one escape and the current rules, ask the model for one rule change
-# apply      — write an accepted proposal's rule to loom and the repo, run the weave's tests
+# apply      — write an accepted proposal's rule to loom and the repo, run the weave's tests,
+#              then replay the escape through the gate to confirm it now refuses it
 #
 #     minimizer ledger
 #     minimizer escapes <repo>
@@ -24,8 +25,13 @@
 #   WEAVE_DIR               the weave's checkout on disk; its own rules file lives in it
 #   WEAVE_RULES_FILE        the local rules file under WEAVE_DIR (default guidelines/rules.md)
 #   WEAVE_TEST              the weave's test command (default `stol test cases/*.json`)
+#   WEAVE_HOST_FILE         the gate's threading, the JSON `stol --host` serves (default: the
+#                           one *.json beside the weave's document in WEAVE_DIR)
 #
-# Requires: bash, curl, jq.
+# apply's replay runs the gate, and the gate makes real model calls, so apply
+# needs MODEL_URL, MODEL_KEY and MODEL too.
+#
+# Requires: bash, curl, jq. The replay needs a `stol` binary on PATH.
 set -eu
 
 PROG=$(basename "$0")
@@ -57,6 +63,13 @@ WRITE_AGENT=minimizer
 TIMEOUT=30
 MODEL_TIMEOUT=120
 
+# The replay's patience. The gate calls a model at least once, so one record
+# takes a while: wait up to REPLAY_START_STEPS seconds for the gate to come up,
+# then poll REPLAY_STEPS times, one REPLAY_STEP_SECONDS apart, for the verdict.
+REPLAY_START_STEPS=${REPLAY_START_STEPS:-60}
+REPLAY_STEPS=${REPLAY_STEPS:-100}
+REPLAY_STEP_SECONDS=${REPLAY_STEP_SECONDS:-3}
+
 die() {
   printf '%s: %s\n' "$PROG" "$1" >&2
   exit 1
@@ -70,18 +83,19 @@ subcommands:
   ledger                       read every verdict memory from loom, print the cost report
   escapes <repo>               the fit verdicts whose record later broke CI
   propose <escape-key>         read one escape and the current rules, ask the model for one rule change
-  apply [--accept] <proposal-id>  write an accepted proposal's rule to loom and the repo, run the tests
+  apply [--accept] <proposal-id>  write an accepted proposal's rule to loom and the repo, run the tests, replay the escape
 
 environment:
   CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777 (required by ledger, escapes, propose and apply)
   CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom (required by ledger, escapes, propose and apply)
-  MODEL_URL               the model base URL (required by propose)
-  MODEL_KEY               the model key (required by propose)
-  MODEL                   the model id (required by propose)
+  MODEL_URL               the model base URL (required by propose, and by apply's replay)
+  MODEL_KEY               the model key (required by propose, and by apply's replay)
+  MODEL                   the model id (required by propose, and by apply's replay)
   WEAVE_REPO              the repository the minimizer operates on (required by propose and apply)
   WEAVE_DIR               the weave's checkout on disk (apply; default beside this script, named for WEAVE_REPO)
   WEAVE_RULES_FILE        the local rules file under WEAVE_DIR (apply; default guidelines/rules.md)
   WEAVE_TEST              the weave's test command (apply; default `stol test cases/*.json`)
+  WEAVE_HOST_FILE         the gate's threading `stol --host` serves (apply; default the one *.json beside the weave's document in WEAVE_DIR)
 
 A .env beside this script is sourced if present.
 EOF
@@ -451,6 +465,155 @@ CURRENT RULES ($rules_tag)$rules_text"
   printf '\nraw\n%s\n' "$proposal"
 }
 
+# stop_gate <pid> <port> — stop the gate stol. kill reaches the bash job but not
+# always a native process, so fall back to whatever pid listens on the port.
+stop_gate() {
+  _pid=$1
+  _port=$2
+  kill "$_pid" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 10 ]; do
+    curl -fsS --max-time 1 "http://127.0.0.1:$_port/health" >/dev/null 2>&1 || return 0
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if command -v powershell >/dev/null 2>&1 && command -v netstat >/dev/null 2>&1; then
+    _pid2=$(netstat -ano 2>/dev/null | grep "127.0.0.1:$_port " | grep -i listening | awk '{print $NF}' | head -1)
+    [ -n "$_pid2" ] && powershell -NoProfile -Command "Stop-Process -Id $_pid2 -Force" >/dev/null 2>&1 || true
+  fi
+}
+
+# replay_through_gate <repo> <request> — run the gate on one request and read the
+# verdict it rests at. The gate is a weave hosted by stol: start one on a free
+# port with a data file of its own, post the request as a record, wait for the
+# record to leave its running states and rest, then read its state. Sets
+# REPLAY_VERDICT to that state. Returns 0 when the gate answered, 1 when it could
+# not be started, posted to, or timed out.
+replay_through_gate() {
+  repo=$1
+  request=$2
+
+  command -v stol >/dev/null 2>&1 || {
+    printf '%s: stol is not on PATH; the replay needs the gate runtime\n' "$PROG" >&2
+    return 1
+  }
+
+  # The threading the gate runs as: WEAVE_HOST_FILE if set, else the one *.json
+  # beside the weave's document in WEAVE_DIR (the file that is not *.stol.json).
+  host_file=${WEAVE_HOST_FILE:-}
+  if [ -z "$host_file" ]; then
+    host_file=$(find "$WEAVE_DIR" -maxdepth 1 -name '*.json' ! -name '*.stol.json' 2>/dev/null | head -1)
+  fi
+  if [ -z "$host_file" ] || [ ! -f "$host_file" ]; then
+    printf '%s: no host file for the gate (set WEAVE_HOST_FILE); looked in %s\n' "$PROG" "$WEAVE_DIR" >&2
+    return 1
+  fi
+
+  # stol is a native program and cannot read an MSYS path, so hand it the native
+  # form where cygpath can make one.
+  host_native=$host_file
+  command -v cygpath >/dev/null 2>&1 && host_native=$(cygpath -m "$host_file")
+
+  data=$(mktemp "${TMPDIR:-/tmp}/minimizer-replay.XXXXXX") || {
+    printf '%s: cannot make a data file for the replay\n' "$PROG" >&2
+    return 1
+  }
+  rm -f "$data"
+  data_native=$data
+  command -v cygpath >/dev/null 2>&1 && data_native=$(cygpath -m "$data")
+  stol_log=$(mktemp "${TMPDIR:-/tmp}/minimizer-replay-log.XXXXXX") || {
+    printf '%s: cannot make a log file for the replay\n' "$PROG" >&2
+    rm -f "$data"
+    return 1
+  }
+
+  # A free port, found by asking a few candidates for their health check.
+  port=""
+  try=0
+  while [ "$try" -lt 20 ]; do
+    p=$(((RANDOM % 20000) + 20000))
+    if ! curl -fsS --max-time 1 "http://127.0.0.1:$p/health" >/dev/null 2>&1; then
+      port=$p
+      break
+    fi
+    try=$((try + 1))
+  done
+  if [ -z "$port" ]; then
+    printf '%s: could not find a free port for the gate\n' "$PROG" >&2
+    rm -f "$data" "$stol_log"
+    return 1
+  fi
+
+  # Start the gate. Its leaves read MODEL_URL and the loom address from the
+  # environment of the process that starts stol, so it inherits this one.
+  stol --host "$host_native" --port "$port" --data "$data_native" >"$stol_log" 2>&1 &
+  stol_pid=$!
+
+  # Wait for the gate to answer its health check.
+  up=0
+  i=0
+  while [ "$i" -lt "$REPLAY_START_STEPS" ]; do
+    if curl -fsS --max-time 1 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+      up=1
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  if [ "$up" != 1 ]; then
+    printf '%s: the gate did not start on port %s; its log:\n' "$PROG" "$port" >&2
+    sed 's/^/  /' "$stol_log" >&2 2>/dev/null || true
+    stop_gate "$stol_pid" "$port"
+    rm -f "$data" "$stol_log"
+    return 1
+  fi
+
+  # Post the request as a record.
+  body=$(jq -nc --arg r "$request" --arg repo "$repo" '{request: $r, repo: $repo}')
+  answer=$(curl -sS --max-time 10 -X POST "http://127.0.0.1:$port/records" \
+    -H 'content-type: application/json' --data-binary "$body") || answer=""
+  if [ -z "$answer" ]; then
+    printf '%s: the gate refused the record\n' "$PROG" >&2
+    stop_gate "$stol_pid" "$port"
+    rm -f "$data" "$stol_log"
+    return 1
+  fi
+  id=$(printf '%s' "$answer" | jq -r '.id // empty' 2>/dev/null)
+  if [ -z "$id" ]; then
+    printf '%s: the gate returned no record id: %s\n' "$PROG" "$answer" >&2
+    stop_gate "$stol_pid" "$port"
+    rm -f "$data" "$stol_log"
+    return 1
+  fi
+
+  # Wait for the verdict: the record leaves its running states and rests at one
+  # of the gate's terminal states.
+  state=""
+  i=0
+  while [ "$i" -lt "$REPLAY_STEPS" ]; do
+    state=$(curl -s --max-time 5 "http://127.0.0.1:$port/records/$id" | jq -r '.state // empty' 2>/dev/null)
+    case "$state" in
+      fit | too-big | reshape-needed | broken) break ;;
+    esac
+    sleep "$REPLAY_STEP_SECONDS"
+    i=$((i + 1))
+  done
+
+  stop_gate "$stol_pid" "$port"
+  rm -f "$data" "$stol_log"
+
+  case "$state" in
+    fit | too-big | reshape-needed | broken)
+      REPLAY_VERDICT=$state
+      return 0
+      ;;
+    *)
+      printf '%s: the gate timed out or ended at an unexpected state: %s\n' "$PROG" "${state:-<none>}" >&2
+      return 1
+      ;;
+  esac
+}
+
 # apply [--accept] <proposal-id> — write an accepted proposal's rule to loom and
 # to the weave's own rules file, then run the weave's tests. The person's move
 # is the accept: without --accept the prompt is read and only "yes" goes on.
@@ -573,10 +736,54 @@ $rule"
 
   if [ "$test_status" -eq 0 ]; then
     printf '\ntests passed\n'
-    exit 0
+  else
+    printf '\nwarning: the tests failed (exit %s). the rule is committed; if it caused the regression, revert it.\n' "$test_status"
   fi
-  printf '\nwarning: the tests failed (exit %s). the rule is committed; if it caused the regression, revert it.\n' "$test_status"
-  exit 0
+
+  # 5. Replay the escape the proposal answers, through the gate, now that the new
+  #    rule is in place. The gate once passed this request; the whole point of
+  #    the rule is that it no longer does. The proposal memory carries the escape
+  #    key, and the escape carries the request the gate judged. A gate that
+  #    still passes the request, or one that cannot be run, is an improvement
+  #    that is NOT confirmed.
+  [ -n "${MODEL_URL:-}" ] || die "MODEL_URL is not set (the replay runs the gate, which makes a model call)"
+  [ -n "${MODEL_KEY:-}" ] || die "MODEL_KEY is not set (the replay runs the gate, which makes a model call)"
+  [ -n "${MODEL:-}" ] || die "MODEL is not set (the replay runs the gate, which makes a model call)"
+
+  escape_key=$(printf '%s' "$proposal_json" | jq -r '.escape // .data.escape // empty')
+  [ -n "$escape_key" ] || die "the proposal at $proposal_key carries no escape key, so nothing can be replayed"
+
+  get_body=$(jq -nc \
+    --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" --arg k "$escape_key" \
+    '{org: $org, namespace: $ns, agent: $agent, memory_key: $k}')
+  loom_call "memory.get" "$get_body" || exit 1
+
+  found=$(printf '%s' "$LOOM_RESP" | jq -r '.found // false')
+  [ "$found" = "true" ] || die "no escape memory at $escape_key"
+  escape_json=$(printf '%s' "$LOOM_RESP" | jq -c '.value')
+  request=$(printf '%s' "$escape_json" | jq -r '.request // .change // .sentence // empty')
+  [ -n "$request" ] || die "the escape at $escape_key carries no request, so nothing can be replayed"
+
+  printf '\nreplaying the escape through the gate: %s\n' "$escape_key"
+  if ! replay_through_gate "$repo" "$request"; then
+    printf '%s: the replay could not be run; the improvement is not confirmed\n' "$PROG" >&2
+    exit 1
+  fi
+
+  case "$REPLAY_VERDICT" in
+    too-big | reshape-needed)
+      printf 'improvement confirmed: the gate now refuses what it used to pass.\n'
+      exit 0
+      ;;
+    fit)
+      printf 'improvement NOT confirmed: the gate still passes this request. The rule change did not catch the escape.\n'
+      exit 1
+      ;;
+    *)
+      printf '%s: the gate ended at an unexpected state: %s\n' "$PROG" "$REPLAY_VERDICT" >&2
+      exit 1
+      ;;
+  esac
 }
 
 op=${1:-}

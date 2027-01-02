@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# apply-test — prove `minimizer apply` reads a proposal, writes the rule to loom
+# and to the weave's own rules file, runs the weave's tests, and reports them.
+#
+# It writes one proposal memory and one rules document to loom, lays out a small
+# fake weave checkout with a guidelines/rules.md and a mock test command, runs
+# `minimizer apply --accept`, and checks that the rule landed in both places and
+# that the test ran. The namespace is shared, so it works against a test repo tag
+# of its own and deletes everything it wrote.
+#
+# It needs a loom to talk to:
+#
+#     CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#     CLICKHOUSE_LOOM_TOKEN   a token with writer and viewer over engineering
+#
+# Requires: bash, curl, jq.
+
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+PROG=$(basename "$0")
+
+fail() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+ok() { printf 'ok  %s\n' "$1"; }
+
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || fail "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || fail "CLICKHOUSE_LOOM_TOKEN is not set"
+command -v curl >/dev/null 2>&1 || fail "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || fail "jq is not on PATH"
+
+ORG=hopecurrent
+NS=engineering
+AGENT=apply-test
+TEST_REPO=hopecurrent/apply-test-repo
+
+STAMP=$(date +%s)-$$
+PROPOSAL_ID="test-proposal-$STAMP"
+PROPOSAL_KEY="proposal/$TEST_REPO/$PROPOSAL_ID"
+RULES_TAG="rules:$TEST_REPO"
+RULES_URI="apply-test/rules-$STAMP.md"
+
+# The rule the proposal asks to apply, and the rules document it joins.
+NEW_RULE='A change request that both renames an option and adds a flag is too big: one purpose is one lane.'
+OLD_RULE='A change request that touches two parts is too big: one purpose is one lane.'
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/apply-test.XXXXXX")
+# A native tool (jq) cannot read an MSYS path, so hand it the mixed form; bash
+# keeps using the MSYS form. Both name the same file.
+WEAVE_DIR="$TMP/weave"
+trap 'cleanup' EXIT
+
+loom() { # loom <op> <json-body> — POST, print the answer.
+  curl -sS -m 20 -X POST "${CLICKHOUSE_LOOM_URL%/}/v1/$1" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$2"
+}
+
+cleanup() {
+  loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$PROPOSAL_KEY" \
+    '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
+    '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+
+# --- write the rules document the rule is added to ---
+rules_content="# apply-test rules
+# One rule a line.
+$OLD_RULE"
+resp=$(loom knowledge.add "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" --arg c "$rules_content" --arg tag "$RULES_TAG" \
+  '{org: $o, namespace: $n, source_uri: $u, content: $c, title: "apply-test rules",
+    tags: [$tag], agent: "apply-test"}')")
+printf '%s' "$resp" | jq -e '.found == true or .doc_id != null or .source_uri != null' >/dev/null 2>&1 \
+  || fail "could not write the rules document: $resp"
+ok "wrote rules document tagged $RULES_TAG"
+
+# --- write the proposal apply is asked to apply ---
+# The propose subcommand writes exactly this shape: the model's {action, rule,
+# reason} plus the escape it answers. The test writes it by hand.
+proposal_val=$(jq -nc \
+  --arg rule "$NEW_RULE" --arg esc "escape/$TEST_REPO/seed-$STAMP" \
+  '{action: "add", rule: $rule,
+    reason: "The escape asked for a rename and a new flag at once, and the gate said fit.",
+    escape: $esc}')
+resp=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$PROPOSAL_KEY" --argjson v "$proposal_val" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v, files: ["apply-test"]}')")
+printf '%s' "$resp" | jq -e '.status == "active"' >/dev/null 2>&1 \
+  || fail "could not write the proposal memory: $resp"
+ok "wrote proposal memory $PROPOSAL_KEY"
+
+# --- lay out the weave's checkout and its own rules file ---
+mkdir -p "$WEAVE_DIR/guidelines"
+printf '# rules for %s\n# One rule a line.\n\n%s\n' "$TEST_REPO" "$OLD_RULE" >"$WEAVE_DIR/guidelines/rules.md"
+
+# --- the mock test command the weave would run ---
+# It asserts the rule reached the file, then records that it ran. Pointed at by
+# WEAVE_TEST, so the test needs no stol and no cases/.
+cat >"$TMP/test.sh" <<SH
+#!/usr/bin/env bash
+set -eu
+grep -q "renames an option and adds a flag" guidelines/rules.md
+printf 'mock tests: the rule is in guidelines/rules.md\n'
+: >"$TMP/test-ran"
+SH
+chmod +x "$TMP/test.sh"
+ok "laid out the weave checkout and the mock test command"
+
+# --- run the real script from a copy with no .env beside it, so a developer's
+#     own .env cannot shadow the environment this test sets ---
+mkdir -p "$TMP/bin"
+cp "$HERE/minimizer" "$TMP/bin/minimizer"
+chmod +x "$TMP/bin/minimizer"
+MINIMIZER="$TMP/bin/minimizer"
+
+run_apply() { # run_apply <extra...> — the CLI with the loom + weave env set.
+  CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
+    CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+    WEAVE_REPO="$TEST_REPO" \
+    WEAVE_DIR="$WEAVE_DIR" \
+    WEAVE_TEST="$TMP/test.sh" \
+    "$MINIMIZER" apply "$@"
+}
+
+# --- the happy path: --accept skips the prompt, the rule lands, the test runs ---
+set +e
+out=$(run_apply --accept "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+printf '%s\n' "$out"
+
+[ "$status" -eq 0 ] || fail "apply should exit 0 on success, got $status"
+ok "apply exited 0"
+
+printf '%s\n' "$out" | grep -q "proposal $PROPOSAL_KEY" \
+  || fail "the proposal header is missing; output was:\n$out"
+printf '%s\n' "$out" | grep -q "^rule    A change request that both renames" \
+  || fail "the proposal's rule line is missing; output was:\n$out"
+ok "apply printed the proposal for review"
+
+printf '%s\n' "$out" | grep -q "wrote the rule to loom at $RULES_URI" \
+  || fail "apply did not report writing to loom; output was:\n$out"
+printf '%s\n' "$out" | grep -q "wrote the rule to $WEAVE_DIR/guidelines/rules.md" \
+  || fail "apply did not report writing the local rules file; output was:\n$out"
+ok "apply reported the loom and the local writes"
+
+# The local file carries both the old rule and the new one.
+grep -q "renames an option and adds a flag" "$WEAVE_DIR/guidelines/rules.md" \
+  || fail "the new rule is not in the local rules file"
+grep -q "touches two parts is too big" "$WEAVE_DIR/guidelines/rules.md" \
+  || fail "the old rule is missing from the local rules file"
+ok "the local rules file carries the new rule and the old one"
+
+# The loom document carries the new rule too, once the index catches up.
+found_loom=0
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+  doc=$(loom knowledge.get "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
+    '{org: $o, namespace: $n, source_uri: $u}')")
+  if printf '%s' "$doc" | jq -e 'select(.found == true) | .content' 2>/dev/null \
+    | grep -q "renames an option and adds a flag"; then
+    found_loom=1
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 2
+done
+[ "$found_loom" -eq 1 ] || fail "the loom rules document was not updated with the new rule"
+ok "the loom rules document carries the new rule"
+
+# The mock test command actually ran.
+[ -f "$TMP/test-ran" ] || fail "the weave's test command did not run"
+printf '%s\n' "$out" | grep -q "tests passed" || fail "apply did not report tests passing"
+ok "the weave's test command ran and passed"
+
+# --- a failing test: apply still exits 0 and warns, because the rule is committed ---
+set +e
+out=$(CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+  WEAVE_REPO="$TEST_REPO" WEAVE_DIR="$WEAVE_DIR" WEAVE_TEST=false \
+  "$MINIMIZER" apply --accept "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+[ "$status" -eq 0 ] || fail "apply should exit 0 even when the tests fail, got $status"
+printf '%s\n' "$out" | grep -q "warning: the tests failed" \
+  || fail "apply did not warn that the tests failed; output was:\n$out"
+ok "a failing test warns but still exits 0"
+
+# --- the decline path: without --accept, anything but yes stops before the write ---
+before=$(cat "$WEAVE_DIR/guidelines/rules.md")
+set +e
+out=$(printf 'no\n' | run_apply "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+[ "$status" -ne 0 ] || fail "apply should exit non-zero when the owner declines"
+printf '%s\n' "$out" | grep -q "not applied" \
+  || fail "apply did not report the decline; output was:\n$out"
+[ "$(cat "$WEAVE_DIR/guidelines/rules.md")" = "$before" ] \
+  || fail "a declined apply must not change the local rules file"
+ok "declining stops before any write and exits non-zero"
+
+# --- yes on stdin applies without --accept ---
+set +e
+out=$(printf 'yes\n' | run_apply "$PROPOSAL_ID" 2>&1)
+status=$?
+set -e
+[ "$status" -eq 0 ] || fail "apply should exit 0 when the prompt is answered yes, got $status"
+ok "answering yes on stdin applies"
+
+# --- the error paths, each must exit 1 ---
+if run_apply --accept "no-such-proposal-key" >/dev/null 2>&1; then
+  fail "apply should exit 1 when the proposal memory does not exist"
+fi
+ok "a missing proposal memory exits 1"
+
+if CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
+  WEAVE_DIR="$WEAVE_DIR" WEAVE_TEST="$TMP/test.sh" \
+  "$MINIMIZER" apply --accept "$PROPOSAL_ID" >/dev/null 2>&1; then
+  fail "apply should exit 1 when WEAVE_REPO is not set"
+fi
+ok "a missing WEAVE_REPO exits 1"
+
+if CLICKHOUSE_LOOM_URL=http://127.0.0.1:9 CLICKHOUSE_LOOM_TOKEN=x \
+  WEAVE_REPO="$TEST_REPO" WEAVE_DIR="$WEAVE_DIR" WEAVE_TEST="$TMP/test.sh" \
+  "$MINIMIZER" apply --accept "$PROPOSAL_ID" >/dev/null 2>&1; then
+  fail "apply should exit 1 when loom is unreachable"
+fi
+ok "an unreachable loom exits 1"
+
+printf '%s: ok\n' "$PROG"

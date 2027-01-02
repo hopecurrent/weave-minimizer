@@ -42,6 +42,8 @@ ESCAPE_ARG="test-escape-$STAMP"
 ESCAPE_KEY="escape/$TEST_REPO/$ESCAPE_ARG"
 RULES_TAG="rules:$TEST_REPO"
 RULES_URI="propose-test/rules-$STAMP.txt"
+# The keys of the proposal memories propose writes; cleaned up on exit.
+PROPOSAL_KEYS=""
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/propose-test.XXXXXX")
 # A native tool (python3, jq) cannot read an MSYS path, so hand it the mixed
@@ -59,6 +61,10 @@ loom() { # loom <op> <json-body> — POST, print the answer.
 cleanup() {
   loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a "$AGENT" --arg k "$ESCAPE_KEY" \
     '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  for k in ${PROPOSAL_KEYS:-}; do
+    loom memory.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a minimizer --arg k "$k" \
+      '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  done
   loom knowledge.delete "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg u "$RULES_URI" \
     '{org: $o, namespace: $n, source_uri: $u}')" >/dev/null 2>&1 || true
   [ -n "${MOCK_PID:-}" ] && kill "$MOCK_PID" >/dev/null 2>&1 || true
@@ -199,6 +205,21 @@ printf '%s' "$raw" | jq -e '.action == "add" and (.rule | startswith("A change r
   || fail "the raw JSON is missing or does not parse; raw was:\n$raw"
 ok "raw JSON is printed and parses"
 
+# --- the proposal is written to loom, and its key is printed, so `apply` can
+#     read it back ---
+PROP_KEY=$(printf '%s\n' "$out" | awk '/^proposal memory  /{print $3}')
+[ -n "$PROP_KEY" ] || fail "the proposal memory key is not printed; output was:\n$out"
+printf '%s' "$PROP_KEY" | grep -q "^proposal/$TEST_REPO/" \
+  || fail "the proposal memory key is not under proposal/$TEST_REPO/: $PROP_KEY"
+PROPOSAL_KEYS="$PROPOSAL_KEYS $PROP_KEY"
+got=$(loom memory.get "$(jq -nc --arg o "$ORG" --arg n "$NS" --arg a '*' --arg k "$PROP_KEY" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k}')")
+printf '%s' "$got" | jq -e '.found == true' >/dev/null 2>&1 \
+  || fail "the proposal memory $PROP_KEY was not written to loom"
+printf '%s' "$got" | jq -r '.value.rule' | grep -q "A change request that both renames" \
+  || fail "the proposal memory does not carry the rule the model returned"
+ok "the proposal is written to loom and its key is printed"
+
 # --- both halves of the request reached the mock model ---
 # The mock does not record its request, so check the minimizer's own contract
 # instead: the escape text and the rules text are what it sends. Re-run and
@@ -248,9 +269,11 @@ CLICKHOUSE_LOOM_URL="$CLICKHOUSE_LOOM_URL" \
   CLICKHOUSE_LOOM_TOKEN="$CLICKHOUSE_LOOM_TOKEN" \
   MODEL_URL="http://127.0.0.1:$(cat "$TMP/rport")" \
   MODEL_KEY="test-key" MODEL="test-model" WEAVE_REPO="$TEST_REPO" \
-  "$MINIMIZER" propose "$ESCAPE_ARG" >/dev/null 2>&1 \
+  "$MINIMIZER" propose "$ESCAPE_ARG" >"$TMP/rec-out" 2>&1 \
   || fail "propose exited non-zero against the recording mock"
 kill "$REC_PID" >/dev/null 2>&1 || true
+REC_KEY=$(awk '/^proposal memory  /{print $3}' "$TMP/rec-out")
+[ -n "$REC_KEY" ] && PROPOSAL_KEYS="$PROPOSAL_KEYS $REC_KEY"
 
 seen_sys=$(jq -r '.messages[0].content' "$TMP_WIN/seen.json")
 seen_user=$(jq -r '.messages[1].content' "$TMP_WIN/seen.json")

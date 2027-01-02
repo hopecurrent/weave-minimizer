@@ -38,10 +38,9 @@ install -m 0755 minimizer ~/.local/bin/minimizer
 | `minimizer ledger` | queries loom verdict memories, prints tokens spent, tokens saved, avg cost |
 | `minimizer escapes <weave>` | finds fit verdicts where CI later failed, returns escape keys |
 | `minimizer propose <escape-key>` | reads escape + current rules, calls model, prints proposed rule change |
-| `minimizer apply <key>` | owner approved: writes rule to loom, runs regression, prints result |
+| `minimizer apply [--accept] <proposal-id>` | owner approved: writes rule to loom and the repo, runs the weave's tests, prints the result |
 
-Only `ledger` and `propose` are built today. `escapes` and `apply` are the shape
-they will take.
+All four subcommands are built.
 
 ### `minimizer ledger`
 
@@ -85,8 +84,8 @@ reached, or answers with an error.
 ### `minimizer propose <escape-key>`
 
 Reads one escape and the current rules for the repo, calls the model once, and
-prints the one rule change that would have caught the escape — then the raw JSON
-the model returned.
+prints the one rule change that would have caught the escape — then writes the
+proposal to loom and prints its key, then the raw JSON the model returned.
 
 ```sh
 minimizer propose test-escape-1234
@@ -99,8 +98,10 @@ action  add
 rule    A change request that both renames an option and adds a flag is too big: one purpose is one lane.
 reason  The escape asked for a rename and a new flag at once, and the gate said fit.
 
+proposal memory  proposal/hopecurrent/weave-is-it-too-big/1798878446-16776
+
 raw
-{"action":"add","rule":"A change request that both renames an option and adds a flag is too big: one purpose is one lane.","reason":"The escape asked for a rename and a new flag at once, and the gate said fit."}
+{"action":"add","rule":"A change request that both renames an option and adds a flag is too big: one purpose is one lane.","reason":"The escape asked for a rename and a new flag at once, and the gate said fit.","escape":"escape/hopecurrent/weave-is-it-too-big/test-escape-1234"}
 ```
 
 How it reads:
@@ -119,10 +120,67 @@ How it reads:
   and the rules. The reply may be a bare JSON object or a fenced one; anything
   else is printed raw and refused. No `temperature` drift: the call pins
   `temperature: 0`, the discipline the gates themselves use.
+- **The proposal memory.** After printing, it writes the proposal to loom under
+  the key `proposal/<repo>/<id>`, where `<id>` is fresh for each run. The value
+  is the model's `{action, rule, reason}` plus the `escape` key it answers, so an
+  owner can trace it. The key is printed as `proposal memory  …`, and `apply`
+  takes the trailing id. A write that fails exits `1`, because without the memory
+  `apply` has nothing to read.
 
 Exit codes: `0` on success. `1` when a required variable is missing, or the
 escape memory does not exist, or loom is unreachable, or the model is
-unreachable, or answers an error, or answers content that is not JSON.
+unreachable, or answers an error, or answers content that is not JSON, or the
+proposal memory cannot be written.
+
+### `minimizer apply [--accept] <proposal-id>`
+
+Writes an accepted proposal's rule to loom and to the weave's own rules file,
+then runs the weave's tests and prints the result. This is the one subcommand
+that changes anything, so the person's word is the gate: it prints the proposal
+for review and reads `yes` from stdin, or `--accept` takes the word as given.
+
+```sh
+minimizer apply --accept 1798878446-16776
+```
+
+```
+proposal proposal/hopecurrent/weave-is-it-too-big/1798878446-16776
+
+action  add
+rule    A change request that both renames an option and adds a flag is too big: one purpose is one lane.
+reason  The escape asked for a rename and a new flag at once, and the gate said fit.
+
+wrote the rule to loom at rules/hopecurrent/weave-is-it-too-big/rules.md (tag rules:hopecurrent/weave-is-it-too-big)
+wrote the rule to D:/hopecurrent/weave-is-it-too-big/guidelines/rules.md
+
+running the weave tests: stol test cases/*.json (in D:/hopecurrent/weave-is-it-too-big)
+
+tests passed
+```
+
+How it reads:
+
+- **The proposal.** It reads the memory whose key is
+  `proposal/<repo>/<proposal-id>`, where `<repo>` is `WEAVE_REPO`. `memory.get`
+  runs under the wildcard agent, because `propose` writes it under its own. The
+  rule it applies is the value's `rule`.
+- **The current rules.** It searches the documents tagged `rules:<repo>` and
+  reads each whole, the same read `propose` makes, so the new rule joins the
+  rules already there rather than replacing them.
+- **The write to loom.** It adds the rule to the first rules document the search
+  returned, with `knowledge.add` under the same tag, so the weave's next run
+  loads it. With no rules document yet, it starts one.
+- **The write to the repo.** It appends the rule to `WEAVE_RULES_FILE` (default
+  `guidelines/rules.md`) under `WEAVE_DIR`, so the rule lives in the repo too,
+  not only in loom.
+- **The tests.** It runs `WEAVE_TEST` (default `stol test cases/*.json`) in
+  `WEAVE_DIR` and prints what it returns. A failure warns and still exits `0`:
+  the rule is committed by then, and reverting it is the owner's move.
+
+Exit codes: `0` on success, and `0` even when the weave's tests fail, because the
+rule is committed and the failure is a warning. `1` when a required variable is
+missing, the proposal memory does not exist, loom is unreachable, or the owner
+does not confirm.
 
 ## `escape-writer`
 
@@ -164,11 +222,18 @@ cannot be reached, or answers non-2xx.
 ## Environment
 
 - `CLICKHOUSE_LOOM_URL` / `CLICKHOUSE_LOOM_TOKEN` — the loom server. Required by
-  `ledger`, `escapes`, `propose` and `scripts/escape-writer`.
+  `ledger`, `escapes`, `propose`, `apply`, and `scripts/escape-writer`.
 - `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`. Required by
-  `propose`; not used by `ledger`.
-- `WEAVE_REPO` — the repository the minimizer operates on. Required by `propose`,
-  because the escape key and the rules tag are built from it.
+  `propose`; not used by the other three.
+- `WEAVE_REPO` — the repository the minimizer operates on. Required by `propose`
+  and `apply`, because the escape, rules and proposal keys are built from it.
+- `WEAVE_DIR` — the weave's checkout on disk, where its own rules file lives.
+  Used by `apply`; it defaults beside the script, under the repository's own
+  name.
+- `WEAVE_RULES_FILE` — the local rules file under `WEAVE_DIR`. Used by `apply`;
+  it defaults to `guidelines/rules.md`.
+- `WEAVE_TEST` — the weave's test command. Used by `apply`; it defaults to
+  `stol test cases/*.json`, run in `WEAVE_DIR`.
 
 A `.env` beside the script is sourced first, if present. `.env` is gitignored;
 copy `.env.example` to start one.
@@ -190,9 +255,9 @@ export CLICKHOUSE_LOOM_TOKEN=…
 
 `test/propose-test` writes one escape memory and one rules document to loom,
 starts a mock model that answers a fenced JSON proposal, runs
-`minimizer propose`, and checks the output shape and the exit codes. It works
-against a test repo tag of its own and deletes everything it wrote. It needs the
-same loom, and `python3` for the mock:
+`minimizer propose`, and checks the output shape, the proposal memory it wrote,
+and the exit codes. It works against a test repo tag of its own and deletes
+everything it wrote. It needs the same loom, and `python3` for the mock:
 
 ```sh
 export CLICKHOUSE_LOOM_URL=http://localhost:7777
@@ -204,13 +269,24 @@ export CLICKHOUSE_LOOM_TOKEN=…
 `scripts/escape-writer`, reads the memory back with `memory.get` to check the
 key and the value, then writes the fit verdict for the same record and runs
 `minimizer escapes` to show the escape is found end to end. It works under a
-repository name of its own and deletes everything it wrote. It needs the same
+repository name of its own and deletes everything it wrote.
+
+`test/apply-test` writes one proposal memory and one rules document to loom,
+lays out a small weave checkout with a `guidelines/rules.md` and a mock test
+command, runs `minimizer apply --accept`, and checks that the rule landed in
+loom and in the file, that the test ran, that a failing test warns but still
+exits `0`, and that a decline or a missing proposal exits `1`. It works against
+a test repo tag of its own and deletes everything it wrote. Both tests need the same
 loom:
 
 ```sh
 export CLICKHOUSE_LOOM_URL=http://localhost:7777
 export CLICKHOUSE_LOOM_TOKEN=…
 ./test/escape-writer-test
+
+or
+
+./test/apply-test
 ```
 
 Requires `bash`, `curl`, `jq` and, for `propose-test`, `python3`.

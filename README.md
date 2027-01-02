@@ -124,10 +124,47 @@ Exit codes: `0` on success. `1` when a required variable is missing, or the
 escape memory does not exist, or loom is unreachable, or the model is
 unreachable, or answers an error, or answers content that is not JSON.
 
+## `escape-writer`
+
+`minimizer escapes` finds escapes that are already in loom. `escape-writer`,
+at `scripts/escape-writer`, is the other half: the script a CI job calls when a
+build fails for a record the gate judged fit. It writes the escape memory the
+`escapes` subcommand reads.
+
+It takes one JSON event on stdin:
+
+```json
+{
+  "repo": "hopecurrent/weave-is-it-too-big",
+  "record_id": "the gate record id that was judged fit",
+  "request": "the original request text",
+  "files": ["the files the change touched"],
+  "tokens_spent": 123,
+  "ci_failure": { "url": "…", "test": "…", "error": "…" },
+  "source": "ci"
+}
+```
+
+- `repo` and `record_id` are required; together they build the memory key
+  `escape/<repo>/<record-id>`, the exact key `minimizer escapes` looks for.
+- `source` defaults to `ci` when the event omits it.
+- The whole event is stored unchanged as the memory's value (a JSON string), and
+  its `files` array is stored on the memory's `files` field.
+- It writes as agent `design-loop`, org `hopecurrent`, namespace `engineering`.
+
+```sh
+echo "$event" | escape-writer
+```
+
+A memory loom reports as already existing (a `conflict_verdict` of `existing`)
+is reported as a warning and left as it stands. Exit codes: `0` on success, on a
+memory that already exists, and `1` when a required variable is missing, or loom
+cannot be reached, or answers non-2xx.
+
 ## Environment
 
 - `CLICKHOUSE_LOOM_URL` / `CLICKHOUSE_LOOM_TOKEN` — the loom server. Required by
-  `ledger` and `propose`.
+  `ledger`, `escapes`, `propose` and `scripts/escape-writer`.
 - `MODEL_URL` / `MODEL_KEY` / `MODEL` — the model for `propose`. Required by
   `propose`; not used by `ledger`.
 - `WEAVE_REPO` — the repository the minimizer operates on. Required by `propose`,
@@ -161,6 +198,19 @@ same loom, and `python3` for the mock:
 export CLICKHOUSE_LOOM_URL=http://localhost:7777
 export CLICKHOUSE_LOOM_TOKEN=…
 ./test/propose-test
+```
+
+`test/escape-writer-test` feeds one known escape event to
+`scripts/escape-writer`, reads the memory back with `memory.get` to check the
+key and the value, then writes the fit verdict for the same record and runs
+`minimizer escapes` to show the escape is found end to end. It works under a
+repository name of its own and deletes everything it wrote. It needs the same
+loom:
+
+```sh
+export CLICKHOUSE_LOOM_URL=http://localhost:7777
+export CLICKHOUSE_LOOM_TOKEN=…
+./test/escape-writer-test
 ```
 
 Requires `bash`, `curl`, `jq` and, for `propose-test`, `python3`.

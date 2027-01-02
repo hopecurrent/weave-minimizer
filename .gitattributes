@@ -1,5 +1,8 @@
 # The shell scripts must keep LF endings on every platform, or the shebang
 # line ends in CR and `./minimizer` fails to start.
 minimizer text eol=lf
+scripts/escape-writer text eol=lf
+test/escapes-test text eol=lf
+test/escape-writer-test text eol=lf
 test/ledger-test text eol=lf
 test/propose-test text eol=lf

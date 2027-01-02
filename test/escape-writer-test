@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# escape-writer-test — prove `scripts/escape-writer` records an escape memory.
+#
+# It feeds a known escape event to the writer, reads the memory back with
+# `memory.get`, and checks the key and the value are what it wrote. Then it
+# writes a fit verdict for the same record and runs `minimizer escapes` to show
+# the escape is found end to end. Everything it writes is deleted on exit.
+#
+# It needs a real loom to talk to:
+#
+#     CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#     CLICKHOUSE_LOOM_TOKEN   a token that can write and read engineering
+#
+# The escape is written under agent `design-loop`, so the reads below use the
+# wildcard agent. The namespace is shared, so the run works under a repository
+# name of its own.
+#
+# Requires: bash, curl, jq.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WRITER="$ROOT/scripts/escape-writer"
+MINIMIZER="$ROOT/minimizer"
+PROG=$(basename "$0")
+
+fail() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+
+ok() { printf 'ok  %s\n' "$1"; }
+
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || fail "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || fail "CLICKHOUSE_LOOM_TOKEN is not set"
+command -v curl >/dev/null 2>&1 || fail "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || fail "jq is not on PATH"
+[ -x "$WRITER" ] || fail "$WRITER is not executable"
+[ -x "$MINIMIZER" ] || fail "$MINIMIZER is not executable"
+
+ORG=hopecurrent
+NS=engineering
+WILDCARD='*'
+
+loom() { # loom <op> <json-body> — POST, print the answer.
+  curl -sS -m 20 -X POST "${CLICKHOUSE_LOOM_URL%/}/v1/$1" \
+    -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data "$2"
+}
+
+STAMP=$(date +%s)-$$
+REPO="escape-writer-test-$STAMP"
+REC="rec-1"
+ESCAPE_KEY="escape/$REPO/$REC"
+VERDICT_KEY="verdict/$REPO/$REC"
+KEYS="$ESCAPE_KEY $VERDICT_KEY"
+cleanup() {
+  for k in $KEYS; do
+    loom memory.delete "$(jq -nc \
+      --arg o "$ORG" --arg n "$NS" --arg a "$WILDCARD" --arg k "$k" \
+      '{org: $o, namespace: $n, agent: $a, memory_key: $k}')" >/dev/null 2>&1 || true
+  done
+}
+trap cleanup EXIT
+
+# --- the escape event as CI would hand it in. `source` is left off so the
+#     writer's "ci" default is exercised too. ---
+event=$(jq -nc \
+  --arg repo "$REPO" --arg rec "$REC" \
+  '{repo: $repo, record_id: $rec,
+    request: "add a retry helper and rename the column",
+    files: ["src/a.ts", "src/b.ts"],
+    tokens_spent: 120,
+    ci_failure: {url: "https://ci.example/hopecurrent/run/1", test: "build", error: "expected 1, got 2"}}')
+
+# --- what the writer is expected to store: the same event, `source` defaulted
+#     to ci and compacted. Key order is normalised before the compare. ---
+expect=$(printf '%s' "$event" | jq -Sc '.source = (.source // "ci")')
+
+# --- write it ---
+out=$("$WRITER" <<<"$event") || fail "escape-writer exited non-zero"
+[ "$out" = "wrote $ESCAPE_KEY" ] || fail "escape-writer printed '$out', expected 'wrote $ESCAPE_KEY'"
+ok "escape-writer wrote the escape and printed its key"
+
+# --- read it back with memory.get, under the wildcard agent ---
+resp=$(loom memory.get "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$WILDCARD" --arg k "$ESCAPE_KEY" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k}')")
+
+printf '%s' "$resp" | jq -e '.found == true' >/dev/null 2>&1 \
+  || fail "memory.get did not find $ESCAPE_KEY: $resp"
+
+# memory.get carries no memory_key of its own, so the key is proven the other
+# way round: the exact key is found, and a key that differs by one character is
+# not. The writer names `design-loop` as its agent; memory.get reports it.
+absent=$(loom memory.get "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$WILDCARD" --arg k "escape/$REPO/rec-nope" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k}')")
+printf '%s' "$absent" | jq -e '.found == false' >/dev/null 2>&1 \
+  || fail "memory.get found a memory at a key the writer never wrote: $absent"
+
+got_agent=$(printf '%s' "$resp" | jq -r '.agent // empty')
+[ "$got_agent" = "design-loop" ] || fail "the memory's agent is '$got_agent', expected 'design-loop'"
+ok "exactly the key the writer wrote resolves, and only it"
+
+# --- the value is the event as a JSON string, unchanged ---
+value_type=$(printf '%s' "$resp" | jq -r '.value | type')
+[ "$value_type" = "string" ] || fail "the value is a $value_type, expected a JSON string"
+
+got=$(printf '%s' "$resp" | jq -r '.value' | jq -Sc .) \
+  || fail "the stored value is not JSON"
+if [ "$got" != "$expect" ]; then
+  fail "the stored value differs.
+  got    $got
+  expect $expect"
+fi
+ok "the stored value is the event, with source defaulted to ci"
+
+# --- the fields a reader leans on survive the round-trip ---
+printf '%s' "$got" | jq -e \
+  --arg repo "$REPO" --arg rec "$REC" \
+  '.repo == $repo and .record_id == $rec and .source == "ci"
+   and .files == ["src/a.ts", "src/b.ts"] and .tokens_spent == 120
+   and .ci_failure.test == "build"' >/dev/null \
+  || fail "a field is missing from the stored value: $got"
+ok "repo, record_id, source, files, tokens_spent and ci_failure survive"
+
+# --- end to end: a fit verdict for the record, then minimizer escapes ---
+write_status=$(loom memory.set "$(jq -nc \
+  --arg o "$ORG" --arg n "$NS" --arg a "$WILDCARD" --arg k "$VERDICT_KEY" \
+  --argjson v "$(jq -nc \
+    '{verdict: "fit", request: "add a retry helper and rename the column", files: ["src/a.ts", "src/b.ts"], tokens_spent: 120}')" \
+  '{org: $o, namespace: $n, agent: $a, memory_key: $k, value: $v}')" | jq -r '.status // empty')
+[ "$write_status" = "active" ] || fail "could not write the fit verdict"
+
+report=""
+attempt=0
+while [ "$attempt" -lt 10 ]; do
+  report=$("$MINIMIZER" escapes "$REPO") || fail "minimizer escapes exited non-zero"
+  printf '%s\n' "$report" | grep -q "^$REC$" && break
+  attempt=$((attempt + 1))
+  sleep 2
+done
+printf '%s\n' "$report" | grep -q "^$REC$" \
+  || fail "minimizer escapes did not list $REC as an escape: $report"
+ok "minimizer escapes finds the escape the writer wrote"
+
+# --- the failure paths ---
+if printf '' | "$WRITER" >/dev/null 2>&1; then
+  fail "an empty stdin should exit 1"
+fi
+if printf 'not json' | "$WRITER" >/dev/null 2>&1; then
+  fail "invalid JSON on stdin should exit 1"
+fi
+ok "an empty or non-JSON event exits 1"
+
+if [ ! -f "$ROOT/.env" ]; then
+  if env -u CLICKHOUSE_LOOM_URL "$WRITER" <<<"$event" >/dev/null 2>&1; then
+    fail "a missing CLICKHOUSE_LOOM_URL should exit 1"
+  fi
+  if env -u CLICKHOUSE_LOOM_TOKEN "$WRITER" <<<"$event" >/dev/null 2>&1; then
+    fail "a missing CLICKHOUSE_LOOM_TOKEN should exit 1"
+  fi
+  ok "a missing URL or token exits 1"
+else
+  printf 'ok  (skipped the missing-env checks: %s supplies the values)\n' "$ROOT/.env"
+fi
+
+printf '%s: ok\n' "$PROG"

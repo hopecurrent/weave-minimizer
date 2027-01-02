@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# escape-writer — record an escape memory when CI fails on a fit verdict.
+#
+# A gate judges one request and writes a verdict memory: fit, too-big or
+# reshape-needed. When the worker's build later fails for that record, the
+# failure is an escape — the gate said fit and CI disagreed. This script reads
+# one escape event as JSON on stdin and writes ONE memory to loom, keyed
+# `escape/<repo>/<record-id>`, which is the sibling `minimizer escapes <repo>`
+# already looks for.
+#
+#     escape-writer < event.json
+#
+# The event, as JSON on stdin:
+#
+#   {
+#     "repo":         "hopecurrent/weave-is-it-too-big",
+#     "record_id":    "the gate record id that was judged fit",
+#     "request":      "the original request text",
+#     "files":        ["the files the change touched"],
+#     "tokens_spent": 123,
+#     "ci_failure":   {"url": "…", "test": "…", "error": "…"},
+#     "source":       "ci"
+#   }
+#
+# `source` defaults to "ci" when the event omits it. The whole event is stored,
+# unchanged, as the memory's value (a JSON string), and its `files` array is
+# stored on the memory's `files` field. A memory that loom already holds at
+# that key is reported as a warning, not an error.
+#
+# Configuration comes from the environment (a .env at the repository root is
+# sourced first, if present):
+#
+#   CLICKHOUSE_LOOM_URL     the loom base URL, e.g. http://localhost:7777
+#   CLICKHOUSE_LOOM_TOKEN   the bearer token for that loom
+#
+# Requires: bash, curl, jq.
+set -eu
+
+PROG=$(basename "$0")
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+
+# Source the repository .env, if there is one. `set -a` exports each assignment
+# so the values reach curl and jq as well.
+if [ -f "$ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT/.env"
+  set +a
+fi
+
+# The one org and namespace every minimizer call is made as, and the agent the
+# escape writer writes under.
+ORG=hopecurrent
+NAMESPACE=engineering
+AGENT=design-loop
+
+# One request's timeout, in seconds.
+TIMEOUT=30
+
+die() {
+  printf '%s: %s\n' "$PROG" "$1" >&2
+  exit 1
+}
+
+command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+command -v jq >/dev/null 2>&1 || die "jq is not on PATH"
+[ -n "${CLICKHOUSE_LOOM_URL:-}" ] || die "CLICKHOUSE_LOOM_URL is not set"
+[ -n "${CLICKHOUSE_LOOM_TOKEN:-}" ] || die "CLICKHOUSE_LOOM_TOKEN is not set"
+
+# 1. The event, whole. It arrives on stdin and must be one JSON object.
+event=$(cat) || die "could not read the event from stdin"
+[ -n "$event" ] || die "no event on stdin"
+printf '%s' "$event" | jq -e 'type == "object"' >/dev/null 2>&1 \
+  || die "the event on stdin is not a JSON object"
+
+# 2. The key is built from the event's repo and record id, both required.
+repo=$(printf '%s' "$event" | jq -r '.repo // empty')
+record_id=$(printf '%s' "$event" | jq -r '.record_id // empty')
+[ -n "$repo" ] || die "the event has no repo"
+[ -n "$record_id" ] || die "the event has no record_id"
+
+key="escape/$repo/$record_id"
+
+# 3. Normalise the event: default `source` to ci, and keep it compact so the
+#    stored value is one JSON string. Everything else is stored as it arrived.
+stored=$(printf '%s' "$event" | jq -c '.source = (.source // "ci")')
+files=$(printf '%s' "$stored" | jq -c '.files // []')
+
+# 4. Write the memory. The value is the event as a JSON string; its files array
+#    rides on the memory's own `files` field.
+body=$(jq -nc \
+  --arg org "$ORG" --arg ns "$NAMESPACE" --arg agent "$AGENT" \
+  --arg key "$key" --arg value "$stored" --argjson files "$files" \
+  '{org: $org, namespace: $ns, agent: $agent, memory_key: $key, value: $value, files: $files}')
+
+url="${CLICKHOUSE_LOOM_URL%/}/v1/memory.set"
+if ! out=$(curl -sS -m "$TIMEOUT" -w $'\n%{http_code}' \
+  -X POST "$url" \
+  -H "Authorization: Bearer $CLICKHOUSE_LOOM_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data "$body" 2>&1); then
+  die "could not reach loom at $url (is the server up?)"
+fi
+
+http=${out##*$'\n'}
+resp=${out%$'\n'*}
+
+printf '%s' "$resp" | jq -e . >/dev/null 2>&1 \
+  || die "loom answered HTTP $http with no JSON: $resp"
+case "$http" in
+  2*) ;;
+  *) die "loom answered HTTP $http: $resp" ;;
+esac
+
+# 5. A key loom already holds is left as it stands, and that is not an error.
+verdict=$(printf '%s' "$resp" | jq -r '.conflict_verdict // ""')
+if [ "$verdict" = "existing" ]; then
+  printf '%s: warning: %s already exists; left as it stands\n' "$PROG" "$key" >&2
+  exit 0
+fi
+
+printf 'wrote %s\n' "$key"
